@@ -27,6 +27,7 @@ import { VideoCategory, VideoItem } from '../../types';
 import { translations } from '../../lib/i18n';
 import { parseVideoSource, ParsedVideoSource, extractIframeSrc } from '../../lib/videoUtils';
 import { createThumbnailSvgDataUri } from '../../lib/mediaPlaceholders';
+import { SeoTagSuggesterBar } from '../studio/SeoTrendsStudio';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -934,6 +935,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   onChange={(e) => setTags(e.target.value)}
                   placeholder="BongoFlava, DarEsSalaam, Sanaa"
                   className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-[#A7B0C0]/60 focus:outline-none focus:border-[#FF3040]"
+                />
+                <SeoTagSuggesterBar
+                  title={title}
+                  category={category}
+                  description={description}
+                  currentTagsCsv={tags}
+                  onUpdateTagsCsv={setTags}
                 />
               </div>
 

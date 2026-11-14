@@ -1252,6 +1252,309 @@ function computeEffectiveLikesCount(video: any, allLikes: Record<string, string[
     }
   });
 
+  // ==========================================
+  // CREATOR STUDIO: TRENDING TAGS & SEO (TREG.TO GATEWAY + TAZAMA ENGINE)
+  // ==========================================
+  const TREG_TOKEN = process.env.TREG_TOKEN || '';
+
+  const CATEGORY_SEO_KEYWORDS: Record<string, string[]> = {
+    Muziki: ['bongo flava', 'muziki mpya 2026', 'nyimbo mpya tanzania', 'audio mpya', 'official video', 'swahili music', 'east africa hits', 'video mpya', 'dar es salaam', 'wasanii tanzania'],
+    Vichekesho: ['vichekesho tanzania', 'comedy bongo', 'utani mpya', 'vichekesho vipya 2026', 'cheka sana', 'shorts tanzania', 'skit za bongo', 'swahili comedy', 'burudani nyumbani'],
+    Habari: ['habari tanzania', 'taarifa ya habari leo', 'matukio tanzania', 'habari za mchana', 'breaking news tz', 'siasa na jamii', 'habari afrika mashariki', 'dar es salaam leo'],
+    Elimu: ['elimu mtandaoni', 'jinsi ya kufanya', 'mafunzo kwa kiswahili', 'teknolojia rahisi', 'ujasiriamali tanzania', 'darasa huru', 'ujuzi wa kidijitali', 'soma nasi'],
+    Michezo: ['michezo tanzania', 'ligi kuu nbc', 'simba sc', 'yanga sc', 'uchambuzi wa soka', 'highlights za leo', 'michezo afrika mashariki', 'taifa stars', 'magoli yote'],
+    Burudani: ['burudani tanzania', 'donghua kiswahili', 'hadithi za kusisimua', 'vipindi vipya', 'maisha ya mastaa', 'tazama tv', 'tamasha la muziki', 'matukio ya wiki'],
+    Filamu: ['bongo movie', 'filamu mpya za kiswahili', 'tamthilia mpya 2026', 'sinema tanzania', 'sehemu ya kwanza', 'full movie swahili', 'igizo jipya', 'movie kali'],
+    Teknolojia: ['teknolojia tanzania', 'simu janja', 'mapitio ya vifaa', 'ai kwa kiswahili', 'mafunzo ya kompyuta', 'programu bora', 'tech east africa'],
+    'Mtindo wa Maisha': ['mtindo wa maisha', 'mapishi ya kiswahili', 'safari tanzania', 'zanzibar vlog', 'mitindo mipya', 'afya na lishe', 'maisha ya kila siku']
+  };
+
+  const SEO_STOPWORDS = new Set([
+    'ya', 'wa', 'na', 'za', 'la', 'kwa', 'katika', 'ni', 'au', 'hii', 'hizi', 'huu',
+    'ile', 'yule', 'wote', 'zote', 'sana', 'tu', 'pia', 'kama', 'kwenye', 'kutoka',
+    'the', 'and', 'for', 'with', 'from', 'this', 'that', 'are', 'you', 'your',
+    'official', 'video', 'full', 'new', 'mpya', 'episode', 'sehemu', 'hd', '4k'
+  ]);
+
+  app.post('/api/creator/seo-trends', async (req, res) => {
+    try {
+      const {
+        topic = '',
+        title = '',
+        description = '',
+        category = 'Muziki',
+        region = 'TZ'
+      } = req.body || {};
+
+      const seedText = [topic, title, description].filter(Boolean).join(' ').trim();
+      const normalizedCategory = typeof category === 'string' && category.trim() ? category.trim() : 'Muziki';
+
+      // 1. Analyze real platform tags from stored Tazama videos
+      const storedVideos = getStoredVideos();
+      const tagStatsMap = new Map<string, { tag: string; videosCount: number; totalViews: number; totalLikes: number }>();
+
+      for (const vid of storedVideos) {
+        if (!vid || !Array.isArray(vid.tags)) continue;
+        const vViews = typeof vid.viewsCount === 'number' ? vid.viewsCount : 0;
+        const vLikes = typeof vid.likesCount === 'number' ? vid.likesCount : 0;
+        for (const rawTag of vid.tags) {
+          if (typeof rawTag !== 'string' || !rawTag.trim()) continue;
+          const cleanTag = rawTag.trim();
+          const key = cleanTag.toLowerCase();
+          const prev = tagStatsMap.get(key) || { tag: cleanTag, videosCount: 0, totalViews: 0, totalLikes: 0 };
+          tagStatsMap.set(key, {
+            tag: prev.tag,
+            videosCount: prev.videosCount + 1,
+            totalViews: prev.totalViews + vViews,
+            totalLikes: prev.totalLikes + vLikes
+          });
+        }
+      }
+
+      const platformTopTags = Array.from(tagStatsMap.values())
+        .sort((a, b) => (b.totalViews + b.totalLikes * 25) - (a.totalViews + a.totalLikes * 25))
+        .slice(0, 10);
+
+      // 2. Optional live lookup via treg.to proxy when TREG_TOKEN is configured server-side
+      const rawTregToken = (process.env.TREG_TOKEN || TREG_TOKEN || '').trim();
+      const activeTregToken = rawTregToken
+        .replace(/^TREG_TOKEN\s*=\s*/i, '')
+        .replace(/^["']|["']$/g, '')
+        .replace(/^Bearer\s+/i, '')
+        .trim();
+      const hasValidConfiguredToken = Boolean(
+        activeTregToken && activeTregToken !== 'YOUR_TREG_API_TOKEN'
+      );
+
+      const tregKeywords: { tag: string; searchVolume?: number }[] = [];
+      let tregActive = false;
+      let tregHttpStatus: number | null = null;
+      let tregErrorDetail: string | null = null;
+
+      if (hasValidConfiguredToken && seedText) {
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 5000);
+          const primaryKeyword = seedText.split(/\s+/).slice(0, 4).join(' ');
+
+          const tregRes = await fetch(
+            'https://treg.to/call/treg.google.keywords.ideas',
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Treg-Token': activeTregToken,
+                'X-Treg-Route-Waterfall': '0'
+              },
+              body: JSON.stringify({
+                keyword: primaryKeyword,
+                country: region === 'KE' ? 'ke' : 'tz',
+                limit: 12
+              }),
+              signal: controller.signal
+            }
+          );
+          clearTimeout(timeoutId);
+          tregHttpStatus = tregRes.status;
+
+          if (tregRes.ok) {
+            const tregJson: any = await tregRes.json();
+            const out = tregJson?.output;
+            const raw = tregJson?.raw;
+            const nestedResult = raw?.tasks?.[0]?.result;
+            const candidates =
+              (Array.isArray(out) && out.length > 0 ? out : null) ||
+              (Array.isArray(out?.keywords) && out.keywords.length > 0 ? out.keywords : null) ||
+              (Array.isArray(out?.ideas) && out.ideas.length > 0 ? out.ideas : null) ||
+              (Array.isArray(out?.suggestions) && out.suggestions.length > 0 ? out.suggestions : null) ||
+              (Array.isArray(out?.results) && out.results.length > 0 ? out.results : null) ||
+              (Array.isArray(out?.items) && out.items.length > 0 ? out.items : null) ||
+              (Array.isArray(raw?.suggestions) && raw.suggestions.length > 0 ? raw.suggestions : null) ||
+              (Array.isArray(raw?.keywords) && raw.keywords.length > 0 ? raw.keywords : null) ||
+              (Array.isArray(raw?.results) && raw.results.length > 0 ? raw.results : null) ||
+              (Array.isArray(nestedResult?.[0]?.items) && nestedResult[0].items.length > 0 ? nestedResult[0].items : null) ||
+              (Array.isArray(nestedResult) && nestedResult.length > 0 ? nestedResult : null) ||
+              (Array.isArray(raw) && raw.length > 0 ? raw : null) ||
+              [];
+
+            const extractItemKeyword = (item: any): string => {
+              if (typeof item === 'string') return item;
+              if (!item || typeof item !== 'object') return '';
+              return (
+                item.keyword ||
+                item.suggestion ||
+                item.value ||
+                item.query ||
+                item.term ||
+                item.text ||
+                item.title ||
+                item.name ||
+                item.keyword_data?.keyword ||
+                ''
+              );
+            };
+
+            const extractSearchVolume = (item: any): number | undefined => {
+              if (!item || typeof item !== 'object') return undefined;
+              const vol =
+                item.search_volume ??
+                item.avg_monthly_searches ??
+                item.volume ??
+                item.keyword_info?.search_volume ??
+                item.keyword_data?.keyword_info?.search_volume;
+              return typeof vol === 'number' ? vol : undefined;
+            };
+
+            for (const item of candidates.slice(0, 16)) {
+              if (item && typeof item === 'object' && Array.isArray(item.items)) {
+                for (const sub of item.items.slice(0, 12)) {
+                  const skw = extractItemKeyword(sub);
+                  if (typeof skw === 'string' && skw.trim()) {
+                    tregKeywords.push({
+                      tag: skw.trim().toLowerCase(),
+                      searchVolume: extractSearchVolume(sub)
+                    });
+                  }
+                }
+                continue;
+              }
+              const kw = extractItemKeyword(item);
+              if (typeof kw === 'string' && kw.trim()) {
+                tregKeywords.push({
+                  tag: kw.trim().toLowerCase(),
+                  searchVolume: extractSearchVolume(item)
+                });
+              }
+            }
+            if (tregKeywords.length > 0) {
+              tregActive = true;
+            }
+          } else {
+            try {
+              const errJson: any = await tregRes.json();
+              if (typeof errJson?.detail === 'string') {
+                tregErrorDetail = errJson.detail.slice(0, 120);
+              }
+            } catch {
+              tregErrorDetail = tregRes.statusText || null;
+            }
+          }
+        } catch {
+          // Graceful fallback to Tazama SEO Engine if external gateway times out or is unavailable
+        }
+      }
+
+      // 3. Extract meaningful tokens and bigrams from creator input
+      const words = seedText
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 3 && !SEO_STOPWORDS.has(w));
+
+      const uniqueWords = Array.from(new Set(words)).slice(0, 6);
+      const topicPhrase = (topic || title || normalizedCategory).trim();
+      const shortPhrase = topicPhrase.split(/\s+/).slice(0, 3).join(' ').toLowerCase();
+      const regionLabel = region === 'KE' ? 'kenya' : 'tanzania';
+      const regionTitleLabel = region === 'KE' ? 'Kenya' : 'Tanzania';
+
+      const seenTags = new Set<string>();
+      const suggestedTags: {
+        tag: string;
+        demandLevel: 'Juu' | 'Wastani' | 'Maalum';
+        searchVolume?: number;
+        source: 'treg' | 'tazama' | 'swahili-seo';
+      }[] = [];
+
+      const pushTag = (
+        raw: string,
+        demandLevel: 'Juu' | 'Wastani' | 'Maalum',
+        source: 'treg' | 'tazama' | 'swahili-seo',
+        searchVolume?: number
+      ) => {
+        const clean = raw.trim().replace(/\s+/g, ' ').toLowerCase();
+        if (!clean || clean.length < 2 || seenTags.has(clean)) return;
+        seenTags.add(clean);
+        suggestedTags.push({ tag: clean, demandLevel, searchVolume, source });
+      };
+
+      // Priority A: Treg live external keywords
+      for (const tk of tregKeywords) {
+        pushTag(tk.tag, (tk.searchVolume || 0) >= 1000 ? 'Juu' : 'Wastani', 'treg', tk.searchVolume);
+      }
+
+      // Priority B: Topic-derived specific phrases
+      if (shortPhrase && shortPhrase.length >= 3) {
+        pushTag(shortPhrase, 'Juu', 'swahili-seo');
+        if (!shortPhrase.includes(regionLabel)) {
+          pushTag(`${shortPhrase} ${regionLabel}`, 'Juu', 'swahili-seo');
+        }
+        if (!/\b202\d\b/.test(shortPhrase)) {
+          pushTag(`${shortPhrase} 2026`, 'Wastani', 'swahili-seo');
+        }
+      }
+      for (const w of uniqueWords) {
+        pushTag(w, 'Wastani', 'swahili-seo');
+      }
+
+      // Priority C: Matching real platform tags from Tazama
+      for (const pt of platformTopTags) {
+        if (suggestedTags.length >= 16) break;
+        pushTag(pt.tag, pt.totalViews >= 1000 ? 'Juu' : 'Wastani', 'tazama');
+      }
+
+      // Priority D: Curated category Swahili SEO keywords
+      const catKeywords = CATEGORY_SEO_KEYWORDS[normalizedCategory] || CATEGORY_SEO_KEYWORDS['Burudani'];
+      for (const ck of catKeywords) {
+        if (suggestedTags.length >= 16) break;
+        pushTag(ck, 'Juu', 'swahili-seo');
+      }
+
+      // Ensure platform basics
+      if (suggestedTags.length < 16) pushTag('tazama', 'Juu', 'tazama');
+      if (suggestedTags.length < 16) pushTag(regionLabel, 'Juu', 'swahili-seo');
+
+      // 4. Clean Hashtags
+      const hashtags = Array.from(
+        new Set(
+          suggestedTags
+            .slice(0, 8)
+            .map(t => '#' + t.tag.replace(/[^a-zA-Z0-9\u00C0-\u024F]+/g, ''))
+            .filter(h => h.length > 2)
+        )
+      );
+
+      // 5. Practical Swahili/Bilingual Title Suggestions
+      const baseSubject = topicPhrase || normalizedCategory;
+      const titleSuggestions = [
+        `${baseSubject} | Tazama Video Kamili (2026)`,
+        `${baseSubject} — Matukio Muhimu na Uchambuzi wa Kina`,
+        `Jinsi ya Kuelewa ${baseSubject} kwa Undani (${normalizedCategory})`,
+        `${baseSubject} | ${normalizedCategory} Bora ${regionTitleLabel}`
+      ];
+
+      // 6. Ready-to-copy SEO Description Snippet
+      const topTagLine = suggestedTags.slice(0, 6).map(t => t.tag).join(', ');
+      const descriptionSnippet = `Tazama "${baseSubject}" kwenye kituo chetu cha Tazama (${normalizedCategory}). Usisahau kubonyeza Like, kuacha maoni yako, na ku-Subscribe ili usipitwe na vipindi vipya.\n\nMada kuu: ${topTagLine}\n${hashtags.join(' ')}`;
+
+      res.json({
+        success: true,
+        provider: tregActive ? 'treg' : 'tazama-seo',
+        tregConnected: hasValidConfiguredToken,
+        tregActive,
+        tregStatusCode: tregHttpStatus,
+        tregErrorDetail,
+        category: normalizedCategory,
+        suggestedTags: suggestedTags.slice(0, 16),
+        hashtags,
+        titleSuggestions,
+        descriptionSnippet,
+        platformTopTags
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // Generate Cloudinary signed upload signature for direct browser uploads
   app.post('/api/cloudinary/signature', (req, res) => {
     try {

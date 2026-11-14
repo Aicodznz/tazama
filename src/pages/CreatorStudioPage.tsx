@@ -75,6 +75,7 @@ import {
 } from '../types';
 import { CreateAdModal } from '../components/ads/CreateAdModal';
 import { createAvatarSvgDataUri, createThumbnailSvgDataUri } from '../lib/mediaPlaceholders';
+import { SeoTrendsStudioTab, SeoTagSuggesterBar } from '../components/studio/SeoTrendsStudio';
 
 interface CreatorStudioPageProps {
   onOpenUpload: () => void;
@@ -87,6 +88,7 @@ type StudioTab =
   | 'dashboard' 
   | 'content' 
   | 'upload' 
+  | 'seo_trends'
   | 'analytics' 
   | 'revenue' 
   | 'community' 
@@ -475,6 +477,7 @@ Uchambuzi unaonyesha maudhui ya Exclusive Backstage & Live Performances yana uwe
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'content', label: 'Content Manager', icon: Film, badge: `${creatorVideos.length}` },
     { id: 'upload', label: 'Upload Studio', icon: UploadCloud },
+    { id: 'seo_trends', label: 'Trending Tags & SEO', icon: TrendingUp },
     { id: 'analytics', label: 'Analytics Studio', icon: BarChart3 },
     { id: 'revenue', label: 'Revenue Studio', icon: Wallet, badge: 'TZS' },
     { id: 'community', label: 'Community & Comments', icon: MessageSquare },
@@ -1332,6 +1335,14 @@ Uchambuzi unaonyesha maudhui ya Exclusive Backstage & Live Performances yana uwe
                       />
                     </div>
                   </div>
+
+                  <SeoTagSuggesterBar
+                    title={uploadTitle}
+                    category={uploadCategory}
+                    description={uploadDescription}
+                    currentTagsCsv={uploadTags}
+                    onUpdateTagsCsv={setUploadTags}
+                  />
 
                   <div className="flex justify-end pt-3">
                     <button
@@ -3121,6 +3132,25 @@ Uchambuzi unaonyesha maudhui ya Exclusive Backstage & Live Performances yana uwe
         )}
 
         {/* ------------------------------------------------------------- */}
+        {/* 14b. TRENDING TAGS & SEO STUDIO TAB */}
+        {/* ------------------------------------------------------------- */}
+        {activeTab === 'seo_trends' && (
+          <div className="max-w-5xl mx-auto animate-in fade-in duration-200">
+            <SeoTrendsStudioTab
+              creatorVideos={creatorVideos}
+              onApplyToUploadStudio={({ title, category, tagsCsv, description }) => {
+                if (title) setUploadTitle(title);
+                if (category) setUploadCategory(category);
+                if (tagsCsv) setUploadTags(tagsCsv);
+                if (description) setUploadDescription(description);
+                setUploadStep(1);
+                setActiveTab('upload');
+              }}
+            />
+          </div>
+        )}
+
+        {/* ------------------------------------------------------------- */}
         {/* 15. CREATOR SETTINGS TAB */}
         {/* ------------------------------------------------------------- */}
         {activeTab === 'settings' && (
@@ -3370,6 +3400,34 @@ Uchambuzi unaonyesha maudhui ya Exclusive Backstage & Live Performances yana uwe
                     <option value="Michezo" className="bg-white text-slate-900 dark:bg-[#10131B] dark:text-white">Michezo</option>
                   </select>
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-600 dark:text-[#A7B0C0] mb-1 font-bold">Lebo (Tags - tenganisha kwa mkato):</label>
+                <input
+                  type="text"
+                  value={(editingVideo.tags || []).join(', ')}
+                  onChange={(e) =>
+                    setEditingVideo({
+                      ...editingVideo,
+                      tags: e.target.value.split(',').map(t => t.trim()).filter(Boolean)
+                    })
+                  }
+                  placeholder="bongo flava, tanzania, video mpya"
+                  className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] text-slate-900 dark:text-white text-xs"
+                />
+                <SeoTagSuggesterBar
+                  title={editingVideo.title}
+                  category={editingVideo.category}
+                  description={editingVideo.description}
+                  currentTagsCsv={(editingVideo.tags || []).join(', ')}
+                  onUpdateTagsCsv={(nextCsv) =>
+                    setEditingVideo({
+                      ...editingVideo,
+                      tags: nextCsv.split(',').map(t => t.trim()).filter(Boolean)
+                    })
+                  }
+                />
               </div>
 
               <div className="flex justify-end gap-2 pt-3">
