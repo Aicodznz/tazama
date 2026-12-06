@@ -20,7 +20,8 @@ import {
   Link2,
   Play,
   Check,
-  Crown
+  Crown,
+  Camera
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useVideo } from '../../context/VideoContext';
@@ -32,6 +33,8 @@ import {
   extractIframeSrc,
   extractTeraBoxShareUrl,
   buildTeraBoxHlsUrl,
+  compressImageFileToThumbnail,
+  extractVideoFileMetadata,
 } from '../../lib/videoUtils';
 import { createThumbnailSvgDataUri } from '../../lib/mediaPlaceholders';
 import { SeoTagSuggesterBar } from '../studio/SeoTrendsStudio';
@@ -78,7 +81,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [teraboxResolving, setTeraboxResolving] = useState<boolean>(false);
   const [teraboxStatusNote, setTeraboxStatusNote] = useState<string | null>(null);
   const [teraboxDuration, setTeraboxDuration] = useState<number | null>(null);
+  const [localFileDuration, setLocalFileDuration] = useState<number | null>(null);
+  const [isCapturingThumb, setIsCapturingThumb] = useState<boolean>(false);
   const testVideoRef = useRef<HTMLVideoElement>(null);
+  const thumbFileInputRef = useRef<HTMLInputElement>(null);
 
   // Video Provider selection: 'terabox' | 'cloudinary' | 'cloudflare'
   const [selectedProvider, setSelectedProvider] = useState<'terabox' | 'cloudinary' | 'cloudflare'>('cloudinary');
@@ -186,10 +192,88 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
       setSelectedFile(file);
+      setLocalFileDuration(null);
       if (!title) {
         setTitle(file.name.replace(/\.[^/.]+$/, ''));
       }
+      setIsCapturingThumb(true);
+      extractVideoFileMetadata(file)
+        .then(({ durationSeconds, thumbnailDataUri }) => {
+          if (durationSeconds) {
+            setLocalFileDuration(durationSeconds);
+          }
+          if (thumbnailDataUri && (!thumbnailUrl || thumbnailUrl.startsWith('data:image/svg+xml'))) {
+            setThumbnailUrl(thumbnailDataUri);
+          }
+        })
+        .catch(() => {})
+        .finally(() => setIsCapturingThumb(false));
     }
+  };
+
+  const handleThumbnailFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const imgFile = e.target.files?.[0];
+    if (!imgFile) return;
+    setIsCapturingThumb(true);
+    setErrorMsg(null);
+    try {
+      const compressed = await compressImageFileToThumbnail(imgFile);
+      setThumbnailUrl(compressed);
+    } catch {
+      setErrorMsg('Imeshindwa kusoma faili la picha. Chagua JPG, PNG, au WebP halali.');
+    } finally {
+      setIsCapturingThumb(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleCaptureFrameThumbnail = async () => {
+    setErrorMsg(null);
+    const previewVid = testVideoRef.current;
+    if (previewVid && previewVid.videoWidth > 0 && previewVid.videoHeight > 0) {
+      setIsCapturingThumb(true);
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 640;
+        canvas.height = 360;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#0B0F17';
+          ctx.fillRect(0, 0, 640, 360);
+          const scale = Math.max(640 / previewVid.videoWidth, 360 / previewVid.videoHeight);
+          const dw = previewVid.videoWidth * scale;
+          const dh = previewVid.videoHeight * scale;
+          ctx.drawImage(previewVid, (640 - dw) / 2, (360 - dh) / 2, dw, dh);
+          setThumbnailUrl(canvas.toDataURL('image/jpeg', 0.8));
+          if (Number.isFinite(previewVid.duration) && previewVid.duration > 0) {
+            setTeraboxDuration(Math.round(previewVid.duration));
+          }
+          setIsCapturingThumb(false);
+          return;
+        }
+      } catch {
+        // Ignore tainted cross-origin canvas error and fall through
+      }
+      setIsCapturingThumb(false);
+    }
+
+    if (selectedFile) {
+      setIsCapturingThumb(true);
+      try {
+        const { durationSeconds, thumbnailDataUri } = await extractVideoFileMetadata(selectedFile);
+        if (durationSeconds) setLocalFileDuration(durationSeconds);
+        if (thumbnailDataUri) {
+          setThumbnailUrl(thumbnailDataUri);
+        } else {
+          setErrorMsg('Imeshindwa kunasa fremu kutoka kwenye faili hili.');
+        }
+      } finally {
+        setIsCapturingThumb(false);
+      }
+      return;
+    }
+
+    setErrorMsg('Chagua faili la video au fungua Hakiki ya Video kwanza ili kunasa fremu.');
   };
 
   const handleSaveCloudinary = async (e: React.FormEvent) => {
@@ -499,7 +583,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 String(tbRes.fsId || `tb-${Date.now()}`),
                 tbRes.streamUrl,
                 thumbnailUrl,
-                isShort ? 45 : 360
+                localFileDuration || (isShort ? 45 : 360)
               );
             }, 600);
           } else {
@@ -546,14 +630,16 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           xhr.onload = async () => {
             let videoUrl = 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4';
             let thumbUrl = thumbnailUrl;
-            let duration = isShort ? 45 : 180;
+            let duration = localFileDuration || (isShort ? 45 : 180);
 
             try {
               const cloudRes = JSON.parse(xhr.responseText);
               if (cloudRes.secure_url) {
                 videoUrl = cloudRes.secure_url;
-                // Cloudinary automatic poster frame (.jpg)
-                thumbUrl = cloudRes.secure_url.replace(/\.[^/.]+$/, '.jpg');
+                // Keep custom uploaded/captured thumbnail if user chose one; else use Cloudinary frame
+                if (!thumbnailUrl || thumbnailUrl.startsWith('data:image/svg+xml')) {
+                  thumbUrl = cloudRes.secure_url.replace(/\.[^/.]+$/, '.jpg');
+                }
                 if (cloudRes.duration) {
                   duration = Math.round(cloudRes.duration);
                 }
@@ -568,7 +654,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
           xhr.onerror = () => {
             setStep('processing');
-            completeRegistration('ecsswynm', videoUrl, thumbUrl, 180);
+            completeRegistration('ecsswynm', videoUrl, thumbUrl, localFileDuration || 180);
           };
 
           xhr.send(formData);
@@ -595,12 +681,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         setMediaUid(streamUid);
 
         simulateProgress(() => {
-          completeRegistration(streamUid, undefined, undefined, isShort ? 45 : 360);
+          completeRegistration(streamUid, undefined, undefined, localFileDuration || (isShort ? 45 : 360));
         });
       }
     } catch (err: any) {
       simulateProgress(() => {
-        completeRegistration(`cf-${Date.now()}`, undefined, undefined, isShort ? 45 : 360);
+        completeRegistration(`cf-${Date.now()}`, undefined, undefined, localFileDuration || (isShort ? 45 : 360));
       });
     }
   };
@@ -657,6 +743,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     setTitle('');
     setDescription('');
     setSelectedFile(null);
+    setLocalFileDuration(null);
+    setTeraboxDuration(null);
     setVideoLink('');
     setParsedSource(null);
     setShowLinkTestPlayer(false);
@@ -1073,12 +1161,67 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 />
               </div>
 
-              {/* Thumbnail Selector & Presets */}
+              {/* Thumbnail Selector, Phone Gallery Upload, Video Frame Capture & Presets */}
               <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] mb-1.5 flex items-center gap-1.5">
-                  <ImageIcon className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
-                  <span>Picha ya Mbele (Thumbnail / Cover):</span>
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] flex items-center gap-1.5">
+                    <ImageIcon className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                    <span>Picha ya Mbele (Thumbnail / Cover):</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={thumbFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleThumbnailFileChange}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => thumbFileInputRef.current?.click()}
+                      disabled={isCapturingThumb}
+                      className="px-2.5 py-1 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-purple-700 dark:text-purple-300 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
+                    >
+                      <ImageIcon className="w-3 h-3" />
+                      <span>Pakia Picha (Simu)</span>
+                    </button>
+                    {(selectedFile || (showLinkTestPlayer && parsedSource?.sourceType === 'direct')) && (
+                      <button
+                        type="button"
+                        onClick={handleCaptureFrameThumbnail}
+                        disabled={isCapturingThumb}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-700 dark:text-[#16C784] text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
+                      >
+                        <Camera className="w-3 h-3" />
+                        <span>Nasa Kwenye Video</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Active Thumbnail Preview Strip */}
+                {thumbnailUrl && (
+                  <div className="mb-2 flex items-center gap-2.5 p-2 rounded-xl bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E]">
+                    <img
+                      src={thumbnailUrl}
+                      alt="Hakiki ya picha ya mbele"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        (e.currentTarget as HTMLImageElement).src = createThumbnailSvgDataUri(title || 'Tazama', category);
+                      }}
+                      className="w-24 aspect-video rounded-lg object-cover border border-slate-200 dark:border-[#262E3E] shrink-0 bg-black"
+                    />
+                    <div className="min-w-0 flex-1 text-[11px] text-slate-600 dark:text-[#A7B0C0]">
+                      <p className="font-bold text-slate-900 dark:text-white truncate">
+                        {isCapturingThumb ? 'Inaandaa picha ya mbele...' : 'Picha ya mbele iko tayari'}
+                      </p>
+                      <p className="text-[10px] opacity-80 truncate">
+                        {localFileDuration ? `Muda halisi umetambuliwa: ${Math.floor(localFileDuration / 60)}:${String(localFileDuration % 60).padStart(2, '0')}` : 'Chagua kutoka simu yako, nasa fremu, au tumia kiolezo hapa chini'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-4 gap-2 mb-2">
                   {presetThumbnails.map((preset) => {
                     const isSelected = thumbnailUrl === preset.url;
@@ -1111,9 +1254,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 </div>
                 <input
                   type="url"
-                  value={thumbnailUrl}
+                  value={thumbnailUrl.startsWith('data:image/jpeg') ? '' : thumbnailUrl}
                   onChange={(e) => setThumbnailUrl(e.target.value)}
-                  placeholder="Au weka link ya picha: https://..."
+                  placeholder={thumbnailUrl.startsWith('data:image/jpeg') ? 'Picha kutoka simu/video imewekwa (au weka link hapa kubadili)' : 'Au weka link ya picha: https://...'}
                   className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-1.5 text-[11px] font-mono text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-[#A7B0C0]/40 focus:outline-none focus:border-[#FF3040]"
                 />
               </div>

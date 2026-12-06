@@ -1,27 +1,29 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { 
   Download, 
   CheckCircle2, 
   X, 
-  HardDrive, 
-  Film, 
-  Sparkles, 
   WifiOff, 
-  Play, 
-  ExternalLink,
-  Smartphone,
-  ShieldCheck,
-  Loader2
+  Loader2,
+  AlertCircle
 } from 'lucide-react';
 import { VideoItem } from '../../types';
 import { useVideo } from '../../context/VideoContext';
 import { createThumbnailSvgDataUri } from '../../lib/mediaPlaceholders';
+import { parseVideoSource } from '../../lib/videoUtils';
 
 interface VideoDownloadModalProps {
   isOpen: boolean;
   onClose: () => void;
   video: VideoItem;
   onGoToLibrary?: () => void;
+}
+
+const CHUNK_BYTES = 2 * 1024 * 1024; // Matches /api/terabox/stream 2MB Range cap
+const MAX_IN_MEMORY_BYTES = 250 * 1024 * 1024; // 250MB browser safety ceiling
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
@@ -31,7 +33,6 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
   onGoToLibrary
 }) => {
   const { downloadVideo, isDownloaded, removeDownload } = useVideo();
-  
   const alreadyDownloaded = isDownloaded(video.id);
 
   const [quality, setQuality] = useState<'720p' | '480p' | '360p'>('720p');
@@ -39,128 +40,327 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
     alreadyDownloaded ? 'completed' : 'idle'
   );
   const [progress, setProgress] = useState<number>(0);
+  const [bytesProgress, setBytesProgress] = useState<{ loaded: number; total: number | null }>({
+    loaded: 0,
+    total: null,
+  });
+  const [resolvedSizeBytes, setResolvedSizeBytes] = useState<number | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const parsedSource = parseVideoSource(video.videoUrl || '');
+  const isTeraBox = parsedSource.providerName === 'TeraBox';
+
+  useEffect(() => {
+    setDownloadState(isDownloaded(video.id) ? 'completed' : 'idle');
+    setProgress(0);
+    setDownloadError(null);
+    setBytesProgress({ loaded: 0, total: null });
+    setResolvedSizeBytes(null);
+  }, [video.id, isOpen]);
+
+  // Fetch exact TeraBox file size when opening modal so user sees real MB size
+  useEffect(() => {
+    if (!isOpen || !isTeraBox || !video.videoUrl) return;
+    let cancelled = false;
+    fetch('/api/terabox/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: video.videoUrl }),
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && d?.success && typeof d.sizeBytes === 'number' && d.sizeBytes > 0) {
+          setResolvedSizeBytes(d.sizeBytes);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isTeraBox, video.videoUrl]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   if (!isOpen) return null;
 
+  const durFactor = Math.max(0.25, (video.durationSeconds || 180) / 180);
   const qualityOptions: Array<{
     id: '720p' | '480p' | '360p';
     name: string;
     size: string;
     bytes: number;
     desc: string;
-  }> = [
-    {
-      id: '720p',
-      name: 'Ubora wa Juu (720p HD)',
-      size: '34.5 MB',
-      bytes: 34.5 * 1024 * 1024,
-      desc: 'Inafaa kwa skrini kubwa na picha angavu'
-    },
-    {
-      id: '480p',
-      name: 'Ubora wa Wastani (480p)',
-      size: '18.2 MB',
-      bytes: 18.2 * 1024 * 1024,
-      desc: 'Sawia kati ya ubora mzuri na MB chache'
-    },
-    {
-      id: '360p',
-      name: 'Kubana Bando (360p)',
-      size: '9.8 MB',
-      bytes: 9.8 * 1024 * 1024,
-      desc: 'Inaokoa bando na kupakua haraka sana'
-    }
-  ];
+  }> = isTeraBox && resolvedSizeBytes
+    ? [
+        {
+          id: '720p',
+          name: 'Faili Halisi la TeraBox (Original MP4)',
+          size: formatMb(resolvedSizeBytes),
+          bytes: resolvedSizeBytes,
+          desc: 'Inapakua nakala kamili kwa ajili ya kutazama bila intaneti',
+        },
+      ]
+    : [
+        {
+          id: '720p',
+          name: 'Ubora wa Juu (720p HD)',
+          size: formatMb(34.5 * 1024 * 1024 * durFactor),
+          bytes: Math.round(34.5 * 1024 * 1024 * durFactor),
+          desc: 'Inafaa kwa skrini kubwa na picha angavu',
+        },
+        {
+          id: '480p',
+          name: 'Ubora wa Wastani (480p)',
+          size: formatMb(18.2 * 1024 * 1024 * durFactor),
+          bytes: Math.round(18.2 * 1024 * 1024 * durFactor),
+          desc: 'Sawia kati ya ubora mzuri na MB chache',
+        },
+        {
+          id: '360p',
+          name: 'Kubana Bando (360p)',
+          size: formatMb(9.8 * 1024 * 1024 * durFactor),
+          bytes: Math.round(9.8 * 1024 * 1024 * durFactor),
+          desc: 'Inaokoa bando na kupakua haraka sana',
+        },
+      ];
 
   const selectedOpt = qualityOptions.find((q) => q.id === quality) || qualityOptions[0];
 
-  const handleStartDownload = async () => {
-    setDownloadState('downloading');
-    setProgress(15);
-    setDownloadError(null);
-
-    downloadVideo(video, {
-      quality,
-      fileSizeBytes: Math.round(selectedOpt.bytes)
-    });
-
-    const interval = setInterval(() => {
-      setProgress((prev) => {
-        if (prev >= 90) {
-          clearInterval(interval);
-          finishDownload();
-          return 100;
-        }
-        return prev + Math.floor(Math.random() * 15) + 12;
-      });
-    }, 220);
+  const buildSafeFilename = () => {
+    const cleanTitle = (video.title || 'tazama-video')
+      .replace(/[^a-zA-Z0-9_\u00C0-\u017F\s-]/g, '')
+      .trim()
+      .slice(0, 35)
+      .replace(/\s+/g, '_');
+    return `Tazama_${cleanTitle || 'video'}_${isTeraBox ? 'HD' : quality}.mp4`;
   };
 
-  const finishDownload = async () => {
-    let savedBytes = Math.round(selectedOpt.bytes);
-    const urlToDownload = video.videoUrl;
+  const triggerDeviceDownload = (blob: Blob, fileName: string) => {
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
+  };
 
-    if (urlToDownload) {
+  const cacheOfflineBlob = async (cacheKey: string, blob: Blob) => {
+    if (typeof window !== 'undefined' && 'caches' in window && blob.size > 0) {
       try {
-        const cleanTitle = (video.title || 'tazama-video')
-          .replace(/[^a-zA-Z0-9_\u00C0-\u017F\s-]/g, '')
-          .trim()
-          .slice(0, 35)
-          .replace(/\s+/g, '_');
+        const cache = await caches.open('tazama-offline-videos-v1');
+        await cache.put(
+          cacheKey,
+          new Response(blob, {
+            headers: { 'Content-Type': blob.type || 'video/mp4' },
+          })
+        );
+      } catch {}
+    }
+  };
 
-        const fileName = `Tazama_${cleanTitle}_${quality}.mp4`;
+  const performChunkedOrStreamedDownload = async (signal: AbortSignal): Promise<Blob | null> => {
+    const urlToDownload = parsedSource.streamUrl || video.videoUrl;
+    if (!urlToDownload) return null;
 
-        try {
-          const response = await fetch(urlToDownload, { mode: 'cors' });
-          if (response.ok) {
-            const blob = await response.blob();
-            if (blob.size > 0) {
-              savedBytes = blob.size;
-            }
-            if (typeof window !== 'undefined' && 'caches' in window) {
-              try {
-                const cache = await caches.open('tazama-offline-videos-v1');
-                await cache.put(
-                  urlToDownload,
-                  new Response(blob, {
-                    headers: { 'Content-Type': blob.type || 'video/mp4' }
-                  })
-                );
-              } catch {}
-            }
-            const blobUrl = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = blobUrl;
-            link.download = fileName;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
-          } else {
-            throw new Error('CORS fetch fallback');
-          }
-        } catch {
-          const link = document.createElement('a');
-          link.href = urlToDownload;
-          link.download = fileName;
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
+    // First probe or range-fetch chunk 0
+    const useChunkedRange = isTeraBox || urlToDownload.startsWith('/api/terabox/stream');
+    if (useChunkedRange) {
+      const chunks: Blob[] = [];
+      let offset = 0;
+      let totalBytes: number | null = resolvedSizeBytes;
+      let mimeType = 'video/mp4';
+
+      while (true) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        const end = offset + CHUNK_BYTES - 1;
+        const resp = await fetch(urlToDownload, {
+          headers: { Range: `bytes=${offset}-${end}` },
+          signal,
+        });
+
+        if (!resp.ok && resp.status !== 206) {
+          throw new Error(`HTTP ${resp.status}`);
         }
-      } catch (err) {
-        console.warn('Direct file download fallback triggered', err);
+
+        const ct = resp.headers.get('content-type');
+        if (ct && (ct.startsWith('video/') || ct === 'application/octet-stream')) {
+          mimeType = ct === 'application/octet-stream' ? 'video/mp4' : ct;
+        }
+
+        const contentRange = resp.headers.get('content-range');
+        if (contentRange) {
+          const m = contentRange.match(/bytes\s+\d+-\d+\/(\d+)/i);
+          if (m?.[1]) {
+            totalBytes = parseInt(m[1], 10);
+          }
+        } else if (resp.status === 200) {
+          const cl = resp.headers.get('content-length');
+          if (cl) totalBytes = parseInt(cl, 10);
+        }
+
+        if (totalBytes && totalBytes > MAX_IN_MEMORY_BYTES) {
+          throw new Error('FILE_TOO_LARGE_FOR_CACHE');
+        }
+
+        const chunkBlob = await resp.blob();
+        if (chunkBlob.size === 0) break;
+
+        chunks.push(chunkBlob);
+        offset += chunkBlob.size;
+
+        if (offset > MAX_IN_MEMORY_BYTES) {
+          throw new Error('FILE_TOO_LARGE_FOR_CACHE');
+        }
+
+        setBytesProgress({ loaded: offset, total: totalBytes });
+        if (totalBytes && totalBytes > 0) {
+          setProgress(Math.min(99, Math.round((offset / totalBytes) * 100)));
+        } else {
+          setProgress((p) => Math.min(95, p + 8));
+        }
+
+        if (resp.status === 200) break;
+        if (totalBytes !== null && offset >= totalBytes) break;
+        if (chunkBlob.size < CHUNK_BYTES && totalBytes === null) break;
+      }
+
+      return new Blob(chunks, { type: mimeType });
+    }
+
+    // Standard direct stream with live ReadableStream progress
+    const response = await fetch(urlToDownload, { mode: 'cors', signal });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const contentLengthHeader = response.headers.get('content-length');
+    const total = contentLengthHeader ? parseInt(contentLengthHeader, 10) : null;
+    const reader = response.body?.getReader();
+
+    if (!reader) {
+      return await response.blob();
+    }
+
+    const parts: BlobPart[] = [];
+    let loaded = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        parts.push(value);
+        loaded += value.byteLength;
+        setBytesProgress({ loaded, total });
+        if (total && total > 0) {
+          setProgress(Math.min(99, Math.round((loaded / total) * 100)));
+        } else {
+          setProgress((p) => Math.min(92, p + 5));
+        }
       }
     }
 
-    downloadVideo(video, {
-      quality,
-      fileSizeBytes: savedBytes
-    });
+    return new Blob(parts, { type: response.headers.get('content-type') || 'video/mp4' });
+  };
 
-    setDownloadState('completed');
+  const handleStartDownload = async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setDownloadState('downloading');
+    setProgress(2);
+    setBytesProgress({ loaded: 0, total: resolvedSizeBytes });
+    setDownloadError(null);
+
+    const fileName = buildSafeFilename();
+    let savedBytes = Math.round(selectedOpt.bytes);
+
+    try {
+      const blob = await performChunkedOrStreamedDownload(controller.signal);
+      if (controller.signal.aborted) return;
+
+      if (blob && blob.size > 0) {
+        savedBytes = blob.size;
+        setProgress(100);
+        await cacheOfflineBlob(video.videoUrl, blob);
+        triggerDeviceDownload(blob, fileName);
+      }
+
+      downloadVideo(video, {
+        quality: isTeraBox ? '720p' : quality,
+        fileSizeBytes: savedBytes,
+      });
+      setDownloadState('completed');
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        setDownloadState('idle');
+        setProgress(0);
+        return;
+      }
+
+      if (err?.message === 'FILE_TOO_LARGE_FOR_CACHE') {
+        setDownloadState('idle');
+        setProgress(0);
+        setDownloadError(
+          'Faili hili linazidi MB 250 kwa uhifadhi wa ndani ya kivinjari. Unaweza kulitazama moja kwa moja mtandaoni kwa kasi kupitia HLS.'
+        );
+        return;
+      }
+
+      // Cross-origin fallback for external MP4 links without CORS
+      const fallbackUrl = parsedSource.streamUrl || video.videoUrl;
+      if (fallbackUrl && !isTeraBox) {
+        const link = document.createElement('a');
+        link.href = fallbackUrl;
+        link.download = fileName;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+
+        downloadVideo(video, {
+          quality,
+          fileSizeBytes: savedBytes,
+        });
+        setDownloadState('completed');
+        return;
+      }
+
+      setDownloadState('idle');
+      setProgress(0);
+      setDownloadError('Imeshindwa kupakua faili lote sasa hivi. Tafadhali jaribu tena.');
+    }
+  };
+
+  const handleDownloadAgain = async () => {
+    const fileName = buildSafeFilename();
+    if (typeof window !== 'undefined' && 'caches' in window && video.videoUrl) {
+      try {
+        const cache = await caches.open('tazama-offline-videos-v1');
+        const matched = await cache.match(video.videoUrl);
+        if (matched) {
+          const cachedBlob = await matched.blob();
+          if (cachedBlob.size > 0) {
+            triggerDeviceDownload(cachedBlob, fileName);
+            return;
+          }
+        }
+      } catch {}
+    }
+    handleStartDownload();
+  };
+
+  const handleCancelDownload = () => {
+    abortControllerRef.current?.abort();
+    setDownloadState('idle');
+    setProgress(0);
+    setBytesProgress({ loaded: 0, total: null });
   };
 
   const handleRemove = () => {
@@ -198,7 +398,10 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
             </div>
           </div>
           <button 
-            onClick={onClose}
+            onClick={() => {
+              abortControllerRef.current?.abort();
+              onClose();
+            }}
             className="p-1 rounded-full text-slate-500 dark:text-[#A7B0C0] hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-white/10 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -229,13 +432,20 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
             </div>
           </div>
 
-          {/* Downloading state with progress bar */}
+          {downloadError && (
+            <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <span>{downloadError}</span>
+            </div>
+          )}
+
+          {/* Downloading state with real byte progress bar & cancel */}
           {downloadState === 'downloading' && (
             <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] space-y-3">
               <div className="flex items-center justify-between text-xs font-bold">
                 <span className="flex items-center gap-2 text-slate-900 dark:text-white">
                   <Loader2 className="w-4 h-4 animate-spin text-emerald-600 dark:text-[#16C784]" />
-                  Inapakua faili ({quality})...
+                  Inapakua faili kamili...
                 </span>
                 <span className="font-mono text-emerald-700 dark:text-[#16C784]">{progress}%</span>
               </div>
@@ -248,9 +458,19 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
                 />
               </div>
 
-              <p className="text-[11px] text-slate-600 dark:text-[#A7B0C0] text-center">
-                Tafadhali subiri kidogo, faili linahifadhiwa kwenye Maktaba ya Nje ya Mtandao na kifaa chako.
-              </p>
+              <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-[#A7B0C0]">
+                <span className="font-mono">
+                  {formatMb(bytesProgress.loaded)}
+                  {bytesProgress.total ? ` / ${formatMb(bytesProgress.total)}` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCancelDownload}
+                  className="text-red-600 dark:text-red-400 font-bold hover:underline cursor-pointer"
+                >
+                  Sitisha / Ghairi
+                </button>
+              </div>
             </div>
           )}
 
@@ -263,7 +483,7 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
               <div>
                 <h4 className="text-sm font-extrabold text-slate-900 dark:text-white">Video Imepakuliwa Kikamilifu!</h4>
                 <p className="text-xs text-slate-600 dark:text-[#A7B0C0] mt-1">
-                  Imehifadhiwa kwenye <strong>Maktaba ya Nje ya Mtandao</strong> ya Tazama ({quality}) tayari kutazamwa bila intaneti.
+                  Imehifadhiwa kwenye <strong>Maktaba ya Nje ya Mtandao</strong> ya Tazama tayari kutazamwa bila intaneti.
                 </p>
               </div>
 
@@ -279,7 +499,7 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={finishDownload}
+                  onClick={handleDownloadAgain}
                   className="w-full py-2 rounded-xl bg-white dark:bg-[#232A39] hover:bg-slate-100 dark:hover:bg-[#2E3748] border border-slate-200 dark:border-transparent text-slate-900 dark:text-white font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5 text-emerald-600 dark:text-[#16C784]" />
@@ -301,12 +521,12 @@ export const VideoDownloadModal: React.FC<VideoDownloadModalProps> = ({
           {downloadState === 'idle' && (
             <div className="space-y-3">
               <label className="text-xs font-bold text-slate-600 dark:text-[#A7B0C0] uppercase tracking-wider block">
-                Chagua Ubora wa Video (Quality)
+                {isTeraBox ? 'Maelezo ya Faili la Kupakua' : 'Chagua Ubora wa Video (Quality)'}
               </label>
 
               <div className="space-y-2">
                 {qualityOptions.map((opt) => {
-                  const isSelected = quality === opt.id;
+                  const isSelected = quality === opt.id || qualityOptions.length === 1;
                   return (
                     <div
                       key={opt.id}

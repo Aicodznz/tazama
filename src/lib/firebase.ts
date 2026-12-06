@@ -35,11 +35,13 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// Explicitly use initializeFirestore with experimentalForceLongPolling to avoid 10-second backend timeouts in web, iframe, and sandboxed environments
+// Use auto-detect long polling (default WebChannel with buffering-proxy fallback) instead of forcing XHR long-polling,
+// which can stall for 10+ seconds in iframe and HTTP/2 environments.
 export const db = initializeFirestore(
   app,
   {
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
+    ignoreUndefinedProperties: true,
   },
   (firebaseConfig as any).firestoreDatabaseId || '(default)'
 );
@@ -97,12 +99,11 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
  * Validate connection to Firestore as mandated by the Firebase skill
  */
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
-    const checkPromise = getDocFromServer(doc(db, 'test', 'connection'));
-    const timeoutPromise = new Promise<never>((_, reject) => 
-      setTimeout(() => reject(new Error('Connection check timeout')), 2500)
-    );
-    await Promise.race([checkPromise, timeoutPromise]);
+    await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
@@ -112,7 +113,7 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-// Call test connection silently
+// Call test connection silently on startup
 testConnection().catch(() => {});
 
 export {

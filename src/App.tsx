@@ -263,12 +263,12 @@ const AppContent: React.FC = () => {
         <main 
           className={`flex-1 transition-all duration-300 ${
             activePage === 'shorts'
-              ? 'px-0 sm:px-6 pt-0 sm:pt-3 pb-[62px] md:pb-6'
+              ? 'px-0 sm:px-5 pt-0 sm:pt-3 pb-[62px] md:pb-6'
               : activePage === 'watch' || activePage === 'channel'
-                ? 'px-0 sm:px-6 pt-0 sm:pt-4 pb-20 md:pb-8'
-                : 'px-3 sm:px-6 pt-3 sm:pt-5 pb-20 md:pb-8'
+                ? 'px-0 sm:px-5 pt-0 sm:pt-3 pb-20 md:pb-8'
+                : 'px-3 sm:px-5 pt-2.5 sm:pt-4 pb-20 md:pb-8'
           } min-w-0 ${
-            isSidebarOpen ? 'md:ml-60' : 'md:ml-[72px]'
+            isSidebarOpen ? 'md:ml-[216px]' : 'md:ml-[68px]'
           }`}
         >
           {activePage === 'home' && (

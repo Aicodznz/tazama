@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import Hls from 'hls.js';
 import { 
   Volume2, 
   VolumeX, 
@@ -13,7 +14,7 @@ import { formatDuration } from '../../lib/i18n';
 import { useVideo } from '../../context/VideoContext';
 import { previewManager } from '../../lib/previewManager';
 import { createThumbnailSvgDataUri, createAvatarSvgDataUri } from '../../lib/mediaPlaceholders';
-import { parseVideoSource } from '../../lib/videoUtils';
+import { parseVideoSource, extractTeraBoxShareUrl, buildTeraBoxHlsUrl } from '../../lib/videoUtils';
 import { 
   extractDominantColors, 
   getVideoGradientConfig, 
@@ -55,6 +56,7 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
   const [isVideoLoaded, setIsVideoLoaded] = useState<boolean>(false);
   const [thumbError, setThumbError] = useState<boolean>(false);
   const [previewVideoError, setPreviewVideoError] = useState<boolean>(false);
+  const [previewHlsFallback, setPreviewHlsFallback] = useState<boolean>(false);
   const [quickSaved, setQuickSaved] = useState<boolean>(false);
 
   // Dynamic Thumbnail Color State
@@ -63,6 +65,7 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
   const hoverTimerRef = useRef<any>(null);
   const touchTimerRef = useRef<any>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Total safe video duration
@@ -92,6 +95,19 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
   }, [video, extractedColors]);
 
   const parsedSource = React.useMemo(() => parseVideoSource(video.videoUrl), [video.videoUrl]);
+  const tbShareUrl = React.useMemo(
+    () =>
+      parsedSource.providerName === 'TeraBox'
+        ? extractTeraBoxShareUrl(parsedSource.streamUrl || video.videoUrl)
+        : null,
+    [parsedSource.providerName, parsedSource.streamUrl, video.videoUrl]
+  );
+  const previewHlsUrl =
+    tbShareUrl && !previewHlsFallback
+      ? buildTeraBoxHlsUrl(tbShareUrl, '360p')
+      : /\.m3u8($|\?)/i.test(parsedSource.streamUrl || '') && Hls.isSupported()
+        ? parsedSource.streamUrl
+        : null;
   const canPlayDirectVideo = !isDataSaver && 
     Boolean(video?.videoUrl) && 
     parsedSource.sourceType === 'direct' && 
@@ -128,16 +144,72 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
     return () => clearTimeout(timer);
   }, [autoPlayPreview, isDataSaver, canPlayDirectVideo, video.id]);
 
-  // Clean up timers on unmount
+  // Clean up timers and HLS on unmount
   useEffect(() => {
     return () => {
       if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
       if (touchTimerRef.current) clearTimeout(touchTimerRef.current);
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
     };
   }, []);
 
+  // Attach fast 360p HLS preview when active for TeraBox or .m3u8 streams
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!isPreviewActive || !canPlayDirectVideo || !vid || !previewHlsUrl) return;
+
+    let destroyed = false;
+    let hls: Hls | null = null;
+
+    if (Hls.isSupported()) {
+      hls = new Hls({
+        enableWorker: true,
+        maxBufferLength: 10,
+        maxMaxBufferLength: 15,
+        startLevel: 0,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(previewHlsUrl);
+      hls.attachMedia(vid);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (destroyed) return;
+        vid.muted = isMuted;
+        vid.play()
+          .then(() => setIsVideoLoaded(true))
+          .catch(() => {
+            vid.muted = true;
+            setIsMuted(true);
+            vid.play().then(() => setIsVideoLoaded(true)).catch(() => {});
+          });
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (destroyed || !data.fatal) return;
+        hls?.destroy();
+        hlsRef.current = null;
+        if (tbShareUrl && !previewHlsFallback) {
+          setPreviewHlsFallback(true);
+        } else {
+          setPreviewVideoError(true);
+          setIsVideoLoaded(false);
+        }
+      });
+    } else if (!vid.canPlayType('application/vnd.apple.mpegurl') && tbShareUrl && !previewHlsFallback) {
+      setPreviewHlsFallback(true);
+    }
+
+    return () => {
+      destroyed = true;
+      if (hls) hls.destroy();
+      if (hlsRef.current === hls) hlsRef.current = null;
+    };
+  }, [isPreviewActive, canPlayDirectVideo, previewHlsUrl, previewHlsFallback, tbShareUrl]);
+
   const playVideoSafely = useCallback(() => {
     if (videoRef.current && canPlayDirectVideo) {
+      if (previewHlsUrl && Hls.isSupported() && !hlsRef.current) return;
       videoRef.current.muted = isMuted;
       const playPromise = videoRef.current.play();
       if (playPromise !== undefined) {
@@ -155,7 +227,7 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
           });
       }
     }
-  }, [canPlayDirectVideo, isMuted]);
+  }, [canPlayDirectVideo, isMuted, previewHlsUrl]);
 
   const startPreview = useCallback(() => {
     if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -175,6 +247,13 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
     setIsPreviewActive(false);
     setIsVideoLoaded(false);
     setPreviewTime(0);
+
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.destroy();
+      } catch {}
+      hlsRef.current = null;
+    }
 
     if (videoRef.current) {
       try {
@@ -376,8 +455,15 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
           {/* Cinematic Auto Preview Video Element (Plays muted loop cleanly when playable) */}
           {isPreviewActive && canPlayDirectVideo && (
             <video
+              key={`${video.id}-${previewHlsUrl ? 'hls' : 'direct'}`}
               ref={videoRef}
-              src={parsedSource.streamUrl || video.videoUrl}
+              src={
+                previewHlsUrl
+                  ? Hls.isSupported()
+                    ? undefined
+                    : previewHlsUrl
+                  : parsedSource.streamUrl || video.videoUrl
+              }
               muted={isMuted}
               playsInline
               autoPlay
@@ -389,6 +475,7 @@ export const VideoThumbnailPreview: React.FC<VideoThumbnailPreviewProps> = ({
                 playVideoSafely();
               }}
               onError={() => {
+                if (previewHlsUrl) return;
                 setPreviewVideoError(true);
                 setIsVideoLoaded(false);
               }}

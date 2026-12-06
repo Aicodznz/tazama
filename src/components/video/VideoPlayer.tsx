@@ -27,7 +27,13 @@ import { formatDuration } from '../../lib/i18n';
 import { useVideo } from '../../context/VideoContext';
 import { useAuth } from '../../context/AuthContext';
 import { createAvatarSvgDataUri, createThumbnailSvgDataUri } from '../../lib/mediaPlaceholders';
-import { parseVideoSource, extractTeraBoxShareUrl, buildTeraBoxHlsUrl } from '../../lib/videoUtils';
+import {
+  parseVideoSource,
+  extractTeraBoxShareUrl,
+  buildTeraBoxHlsUrl,
+  savePlaybackPosition,
+  getPlaybackPosition,
+} from '../../lib/videoUtils';
 import { getVideoScenes, getActiveSceneForTime } from '../../lib/videoScenes';
 import { VideoSettingsSheet } from './VideoSettingsSheet';
 import {
@@ -386,6 +392,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           return;
         }
 
+        if (!restore) {
+          const savedPos = getPlaybackPosition(video.id);
+          const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : video.durationSeconds || Infinity;
+          if (savedPos > 1.5 && savedPos < maxDur - 2) {
+            try {
+              el.currentTime = savedPos;
+              setCurrentTime(savedPos);
+            } catch {}
+          }
+        }
+
         if (autoPlay) {
           el.play()
             .then(() => setIsPlaying(true))
@@ -417,6 +434,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     return () => {
       destroyed = true;
+      if (el.currentTime > 0.5) {
+        savePlaybackPosition(video.id, el.currentTime);
+      }
       if (hls) {
         hls.destroy();
       }
@@ -751,12 +771,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const handleTimeUpdate = () => {
     if (videoRef.current) {
       setCurrentTime(videoRef.current.currentTime);
+      if (videoRef.current.currentTime > 0.5) {
+        savePlaybackPosition(video.id, videoRef.current.currentTime);
+      }
     }
   };
 
   const handleLoadedMetadata = () => {
     if (videoRef.current) {
-      setDuration(videoRef.current.duration || video.durationSeconds);
+      const nextDur = videoRef.current.duration || video.durationSeconds;
+      setDuration(nextDur);
       videoRef.current.playbackRate = playbackSpeed;
 
       const restore = pendingSeekRestoreRef.current;
@@ -769,6 +793,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
         }
         return;
+      }
+
+      const savedPos = getPlaybackPosition(video.id);
+      const maxDur = Number.isFinite(nextDur) && nextDur > 0 ? nextDur : Infinity;
+      if (savedPos > 1.5 && savedPos < maxDur - 2) {
+        try {
+          videoRef.current.currentTime = savedPos;
+          setCurrentTime(savedPos);
+        } catch {}
       }
 
       if (autoPlay) {

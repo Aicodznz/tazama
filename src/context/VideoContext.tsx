@@ -58,7 +58,23 @@ import {
   INITIAL_NOTIFICATIONS
 } from '../data/mockData';
 import { useAuth } from './AuthContext';
-import { auth, db, doc, setDoc, updateDoc, deleteDoc, collection, onSnapshot, getDocs, query, where } from '../lib/firebase';
+import {
+  auth,
+  db,
+  doc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  onSnapshot,
+  getDocs,
+  query,
+  where,
+  limit,
+  onAuthStateChanged,
+  handleFirestoreError,
+  OperationType,
+} from '../lib/firebase';
 import { createAvatarSvgDataUri, createThumbnailSvgDataUri } from '../lib/mediaPlaceholders';
 
 const SEED_VIDEO_MAP = new Map<string, VideoItem>(
@@ -451,117 +467,139 @@ export const VideoProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       })
       .catch(() => {});
 
-    // 3. Real-Time Firestore Listener for all uploaded Videos
+    // 3 & 4. Real-Time Firestore Listeners for Videos & Channels (only when authenticated per Firebase rules/best practices)
     let unsubscribeVideos: (() => void) | undefined;
-    try {
-      unsubscribeVideos = onSnapshot(collection(db, 'videos'), (snapshot) => {
-        const firestoreList: VideoItem[] = [];
-        snapshot.forEach((docSnap) => {
-          const vData = docSnap.data() as VideoItem;
-          if (vData && (vData.id || docSnap.id)) {
-            firestoreList.push({
-              ...vData,
-              id: vData.id || docSnap.id
-            });
-          }
-        });
-
-        if (firestoreList.length > 0) {
-          const longVids = firestoreList.filter(v => !v.isShort);
-          const shortVids = firestoreList.filter(v => Boolean(v.isShort));
-
-          setVideos(prev => {
-            const map = new Map<string, VideoItem>();
-            prev.forEach(v => { if (v && v.id) map.set(v.id, v); });
-            longVids.forEach(v => {
-              const existing = map.get(v.id);
-              const nextVideo = preserveLocalSeedVideo(v, existing);
-              map.set(v.id, {
-                ...nextVideo,
-                viewsCount: Math.max(v.viewsCount || 0, existing?.viewsCount || 0),
-                likesCount: Math.max(v.likesCount || 0, existing?.likesCount || 0)
-              });
-            });
-            const merged = Array.from(map.values());
-            try { localStorage.setItem('tazama_custom_videos', JSON.stringify(merged)); } catch {}
-            return merged;
-          });
-
-          setShorts(prev => {
-            const map = new Map<string, VideoItem>();
-            prev.forEach(s => { if (s && s.id) map.set(s.id, s); });
-            shortVids.forEach(s => {
-              const existing = map.get(s.id);
-              if (existing) {
-                map.set(s.id, {
-                  ...existing,
-                  ...s,
-                  viewsCount: Math.max(s.viewsCount || 0, existing.viewsCount || 0),
-                  likesCount: Math.max(s.likesCount || 0, existing.likesCount || 0)
-                });
-              } else {
-                map.set(s.id, s);
-              }
-            });
-            const merged = Array.from(map.values());
-            try { localStorage.setItem('tazama_custom_shorts', JSON.stringify(merged)); } catch {}
-            return merged;
-          });
-
-          // Sync to server disk cache so all clients have fast fallback
-          fetch('/api/videos/sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ videos: firestoreList })
-          }).catch(() => {});
-        }
-      }, (err) => {
-        console.warn('Firestore onSnapshot videos notice:', err.message);
-      });
-    } catch (err) {
-      console.warn('Error setting up Firestore videos listener:', err);
-    }
-
-    // 4. Real-Time Firestore Listener for Channels
     let unsubscribeChannels: (() => void) | undefined;
-    try {
-      unsubscribeChannels = onSnapshot(collection(db, 'channels'), (snapshot) => {
-        const firestoreChannels: Channel[] = [];
-        snapshot.forEach((docSnap) => {
-          const cData = docSnap.data() as Channel;
-          if (cData && (cData.id || docSnap.id)) {
-            firestoreChannels.push({
-              ...cData,
-              id: cData.id || docSnap.id
+
+    const detachFirestoreListeners = () => {
+      if (unsubscribeVideos) {
+        unsubscribeVideos();
+        unsubscribeVideos = undefined;
+      }
+      if (unsubscribeChannels) {
+        unsubscribeChannels();
+        unsubscribeChannels = undefined;
+      }
+    };
+
+    const unsubscribeAuth = onAuthStateChanged(auth, (firebaseUser) => {
+      detachFirestoreListeners();
+      if (!firebaseUser) return;
+
+      try {
+        const publicVideosQuery = query(
+          collection(db, 'videos'),
+          where('visibility', '==', 'public'),
+          limit(100)
+        );
+        unsubscribeVideos = onSnapshot(publicVideosQuery, (snapshot) => {
+          const firestoreList: VideoItem[] = [];
+          snapshot.forEach((docSnap) => {
+            const vData = docSnap.data() as VideoItem;
+            if (vData && (vData.id || docSnap.id)) {
+              firestoreList.push({
+                ...vData,
+                id: vData.id || docSnap.id
+              });
+            }
+          });
+
+          if (firestoreList.length > 0) {
+            const longVids = firestoreList.filter(v => !v.isShort);
+            const shortVids = firestoreList.filter(v => Boolean(v.isShort));
+
+            setVideos(prev => {
+              const map = new Map<string, VideoItem>();
+              prev.forEach(v => { if (v && v.id) map.set(v.id, v); });
+              longVids.forEach(v => {
+                const existing = map.get(v.id);
+                const nextVideo = preserveLocalSeedVideo(v, existing);
+                map.set(v.id, {
+                  ...nextVideo,
+                  viewsCount: Math.max(v.viewsCount || 0, existing?.viewsCount || 0),
+                  likesCount: Math.max(v.likesCount || 0, existing?.likesCount || 0)
+                });
+              });
+              const merged = Array.from(map.values());
+              try { localStorage.setItem('tazama_custom_videos', JSON.stringify(merged)); } catch {}
+              return merged;
+            });
+
+            setShorts(prev => {
+              const map = new Map<string, VideoItem>();
+              prev.forEach(s => { if (s && s.id) map.set(s.id, s); });
+              shortVids.forEach(s => {
+                const existing = map.get(s.id);
+                if (existing) {
+                  map.set(s.id, {
+                    ...existing,
+                    ...s,
+                    viewsCount: Math.max(s.viewsCount || 0, existing.viewsCount || 0),
+                    likesCount: Math.max(s.likesCount || 0, existing.likesCount || 0)
+                  });
+                } else {
+                  map.set(s.id, s);
+                }
+              });
+              const merged = Array.from(map.values());
+              try { localStorage.setItem('tazama_custom_shorts', JSON.stringify(merged)); } catch {}
+              return merged;
+            });
+
+            // Sync to server disk cache so all clients have fast fallback
+            fetch('/api/videos/sync', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ videos: firestoreList })
+            }).catch(() => {});
+          }
+        }, (err) => {
+          console.warn('Firestore onSnapshot videos notice:', err.message);
+        });
+      } catch (err) {
+        console.warn('Error setting up Firestore videos listener:', err);
+      }
+
+      try {
+        const channelsQuery = query(collection(db, 'channels'), limit(100));
+        unsubscribeChannels = onSnapshot(channelsQuery, (snapshot) => {
+          const firestoreChannels: Channel[] = [];
+          snapshot.forEach((docSnap) => {
+            const cData = docSnap.data() as Channel;
+            if (cData && (cData.id || docSnap.id)) {
+              firestoreChannels.push({
+                ...cData,
+                id: cData.id || docSnap.id
+              });
+            }
+          });
+
+          if (firestoreChannels.length > 0) {
+            setChannels(prev => {
+              const map = new Map<string, Channel>();
+              prev.forEach(c => { if (c && c.id) map.set(c.id, c); });
+              firestoreChannels.forEach(c => {
+                const existing = map.get(c.id);
+                map.set(c.id, preserveLocalSeedChannel(c, existing));
+              });
+              const merged = Array.from(map.values());
+              try { localStorage.setItem('tazama_custom_channels', JSON.stringify(merged)); } catch {}
+              return merged;
             });
           }
+        }, (err) => {
+          console.warn('Firestore onSnapshot channels notice:', err.message);
         });
-
-        if (firestoreChannels.length > 0) {
-          setChannels(prev => {
-            const map = new Map<string, Channel>();
-            prev.forEach(c => { if (c && c.id) map.set(c.id, c); });
-            firestoreChannels.forEach(c => {
-              const existing = map.get(c.id);
-              map.set(c.id, preserveLocalSeedChannel(c, existing));
-            });
-            const merged = Array.from(map.values());
-            try { localStorage.setItem('tazama_custom_channels', JSON.stringify(merged)); } catch {}
-            return merged;
-          });
-        }
-      }, (err) => {
-        console.warn('Firestore onSnapshot channels notice:', err.message);
-      });
-    } catch (err) {
-      console.warn('Error setting up Firestore channels listener:', err);
-    }
+      } catch (err) {
+        console.warn('Error setting up Firestore channels listener:', err);
+      }
+    });
 
     return () => {
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      if (unsubscribeVideos) unsubscribeVideos();
-      if (unsubscribeChannels) unsubscribeChannels();
+      unsubscribeAuth();
+      detachFirestoreListeners();
     };
   }, []);
 
@@ -612,7 +650,7 @@ export const VideoProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let unsubscribeSubs: (() => void) | undefined;
     if (auth.currentUser && auth.currentUser.uid === userUid) {
       try {
-        const subQuery = query(collection(db, 'subscriptions'), where('subscriberId', '==', userUid));
+        const subQuery = query(collection(db, 'subscriptions'), where('subscriberId', '==', userUid), limit(100));
         unsubscribeSubs = onSnapshot(subQuery, (snapshot) => {
           const remoteIds: string[] = [];
           snapshot.forEach((docSnap) => {
@@ -753,7 +791,7 @@ export const VideoProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let unsubscribeLikes: (() => void) | undefined;
     if (auth.currentUser && auth.currentUser.uid === userUid) {
       try {
-        const q = query(collection(db, 'likes'), where('userId', '==', userUid));
+        const q = query(collection(db, 'likes'), where('userId', '==', userUid), limit(100));
         unsubscribeLikes = onSnapshot(q, (snapshot) => {
           const firestoreLikedIds: string[] = [];
           snapshot.forEach(docSnap => {
@@ -1178,7 +1216,7 @@ export const VideoProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let unsubscribePls: (() => void) | undefined;
     if (auth.currentUser && auth.currentUser.uid === uid) {
       try {
-        const plQ = query(collection(db, 'playlists'), where('userId', '==', uid));
+        const plQ = query(collection(db, 'playlists'), where('userId', '==', uid), limit(100));
         unsubscribePls = onSnapshot(plQ, (snap) => {
           const remote: Playlist[] = [];
           snap.forEach((d) => {
@@ -1836,8 +1874,37 @@ export const VideoProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [creatorPromotions, setCreatorPromotions] = useState<CreatorPromotion[]>(INITIAL_CREATOR_PROMOTIONS);
 
   const editVideo = (videoId: string, updates: Partial<VideoItem>) => {
-    setVideos(prev => prev.map(v => v.id === videoId ? { ...v, ...updates } : v));
-    setShorts(prev => prev.map(s => s.id === videoId ? { ...s, ...updates } : s));
+    const cleanUpdates = Object.fromEntries(
+      Object.entries(updates).filter(([, val]) => val !== undefined)
+    ) as Partial<VideoItem>;
+
+    setVideos(prev => {
+      const next = prev.map(v => v.id === videoId ? { ...v, ...cleanUpdates } : v);
+      try {
+        const customVids = next.filter(v => !SEED_VIDEO_MAP.has(v.id));
+        localStorage.setItem('tazama_custom_videos', JSON.stringify(customVids));
+      } catch {}
+      return next;
+    });
+    setShorts(prev => prev.map(s => s.id === videoId ? { ...s, ...cleanUpdates } : s));
+    setCurrentVideo(prev => (prev && prev.id === videoId ? { ...prev, ...cleanUpdates } : prev));
+
+    fetch('/api/videos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: videoId, ...cleanUpdates }),
+    }).catch(() => {});
+
+    if (auth.currentUser) {
+      updateDoc(doc(db, 'videos', videoId), cleanUpdates).catch((err: any) => {
+        if (err?.code === 'not-found') return;
+        if (err?.code === 'permission-denied' || String(err?.message || '').toLowerCase().includes('insufficient permissions')) {
+          try {
+            handleFirestoreError(err, OperationType.UPDATE, `videos/${videoId}`);
+          } catch {}
+        }
+      });
+    }
   };
 
   const bulkDeleteVideos = (videoIds: string[]) => {

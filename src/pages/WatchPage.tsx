@@ -27,7 +27,10 @@ import {
   CornerDownRight,
   AlertCircle,
   Sparkles,
-  ListVideo
+  ListVideo,
+  Edit3,
+  Image as ImageIcon,
+  RefreshCw
 } from 'lucide-react';
 import { VideoItem, VideoCategory } from '../types';
 import { VideoPlayer } from '../components/video/VideoPlayer';
@@ -41,6 +44,11 @@ import { useVideo } from '../context/VideoContext';
 import { useAuth } from '../context/AuthContext';
 import { formatViews, formatRelativeTime, formatDuration, translations } from '../lib/i18n';
 import { createAvatarSvgDataUri, createThumbnailSvgDataUri } from '../lib/mediaPlaceholders';
+import {
+  parseVideoSource,
+  extractTeraBoxShareUrl,
+  compressImageFileToThumbnail,
+} from '../lib/videoUtils';
 
 interface WatchPageProps {
   video: VideoItem;
@@ -88,10 +96,11 @@ export const WatchPage: React.FC<WatchPageProps> = ({
     removeFromQueue,
     clearQueue,
     notInterestedIds,
-    hiddenChannelIds
+    hiddenChannelIds,
+    editVideo
   } = useVideo();
   
-  const { profile, language } = useAuth();
+  const { profile, role, language } = useAuth();
   const t = translations[language];
 
   // Live video from context to keep viewsCount and likesCount reactive in real time
@@ -130,8 +139,94 @@ export const WatchPage: React.FC<WatchPageProps> = ({
   const [showDownloadModal, setShowDownloadModal] = useState<boolean>(false);
   const [showShareModal, setShowShareModal] = useState<boolean>(false);
   const [showAiSummaryModal, setShowAiSummaryModal] = useState<boolean>(false);
+  const [showEditModal, setShowEditModal] = useState<boolean>(false);
+  const [editTitle, setEditTitle] = useState<string>('');
+  const [editDescription, setEditDescription] = useState<string>('');
+  const [editCategory, setEditCategory] = useState<VideoCategory>('Burudani');
+  const [editVisibility, setEditVisibility] = useState<'public' | 'unlisted' | 'private'>('public');
+  const [editThumbnailUrl, setEditThumbnailUrl] = useState<string>('');
+  const [editDurationSeconds, setEditDurationSeconds] = useState<number>(0);
+  const [editTagsCsv, setEditTagsCsv] = useState<string>('');
+  const [isSyncingTeraboxMeta, setIsSyncingTeraboxMeta] = useState<boolean>(false);
+  const editThumbInputRef = React.useRef<HTMLInputElement>(null);
   const [newPlaylistTitle, setNewPlaylistTitle] = useState<string>('');
   const [isCreatingPlaylist, setIsCreatingPlaylist] = useState<boolean>(false);
+
+  const canEditVideo = Boolean(
+    profile &&
+      (role === 'admin' ||
+        profile.role === 'admin' ||
+        profile.email === 'amytzee@gmail.com' ||
+        (liveVideo?.channelOwnerId && liveVideo.channelOwnerId === profile.uid))
+  );
+  const isTeraBoxVideo = Boolean(
+    liveVideo?.videoUrl && parseVideoSource(liveVideo.videoUrl).providerName === 'TeraBox'
+  );
+
+  const openEditVideoModal = () => {
+    if (!liveVideo) return;
+    setEditTitle(liveVideo.title || '');
+    setEditDescription(liveVideo.description || '');
+    setEditCategory((liveVideo.category as VideoCategory) || 'Burudani');
+    setEditVisibility(liveVideo.visibility || 'public');
+    setEditThumbnailUrl(liveVideo.thumbnailUrl || '');
+    setEditDurationSeconds(liveVideo.durationSeconds || 0);
+    setEditTagsCsv((liveVideo.tags || []).join(', '));
+    setShowEditModal(true);
+  };
+
+  const handleEditThumbFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFileToThumbnail(file);
+      setEditThumbnailUrl(compressed);
+    } catch {}
+    e.target.value = '';
+  };
+
+  const handleSyncFromTeraBox = async () => {
+    if (!liveVideo?.videoUrl) return;
+    const shareUrl = extractTeraBoxShareUrl(liveVideo.videoUrl) || liveVideo.videoUrl;
+    setIsSyncingTeraboxMeta(true);
+    try {
+      const res = await fetch('/api/terabox/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: shareUrl, refresh: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.success) {
+        if (typeof data.durationSeconds === 'number' && data.durationSeconds > 0) {
+          setEditDurationSeconds(Math.round(data.durationSeconds));
+        }
+        if (data.thumbnailUrl && (!editThumbnailUrl || editThumbnailUrl.startsWith('data:image/svg+xml'))) {
+          setEditThumbnailUrl(data.thumbnailUrl);
+        }
+      }
+    } catch {}
+    setIsSyncingTeraboxMeta(false);
+  };
+
+  const handleSaveVideoEdits = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!liveVideo || !editTitle.trim()) return;
+    editVideo(liveVideo.id, {
+      title: editTitle.trim(),
+      description: editDescription.trim(),
+      category: editCategory,
+      visibility: editVisibility,
+      thumbnailUrl: editThumbnailUrl.trim() || liveVideo.thumbnailUrl,
+      durationSeconds: editDurationSeconds > 0 ? Math.round(editDurationSeconds) : liveVideo.durationSeconds,
+      tags: editTagsCsv
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    });
+    setShowEditModal(false);
+    setBellToast('Mabadiliko ya video yamehifadhiwa kikamilifu!');
+    setTimeout(() => setBellToast(null), 3000);
+  };
 
   // Next video calculation for autoplay (prioritize Playback Queue)
   const nextQueuedVideo = useMemo(() => {
@@ -805,6 +900,18 @@ export const WatchPage: React.FC<WatchPageProps> = ({
                 <Bookmark className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 <span>Orodha</span>
               </button>
+
+              {/* 5.5. Hariri (Edit Video for Creator Owner / Admin) */}
+              {canEditVideo && (
+                <button
+                  onClick={openEditVideoModal}
+                  className="flex items-center gap-1.5 shrink-0 px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-full bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-bold text-slate-900 dark:bg-[#1F2533] dark:hover:bg-[#262E3E] dark:border-white/10 dark:text-white transition-all active:scale-95 cursor-pointer"
+                  title="Hariri maelezo au picha ya video"
+                >
+                  <Edit3 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-blue-600 dark:text-blue-400" />
+                  <span>Hariri</span>
+                </button>
+              )}
 
               {/* 6. More Actions (⋯) */}
               <VideoActionsMenu
@@ -1693,7 +1800,7 @@ export const WatchPage: React.FC<WatchPageProps> = ({
       <VideoDownloadModal
         isOpen={showDownloadModal}
         onClose={() => setShowDownloadModal(false)}
-        video={video}
+        video={liveVideo}
         onGoToLibrary={() => {
           window.dispatchEvent(
             new CustomEvent('tazama_navigate', {
@@ -1702,6 +1809,175 @@ export const WatchPage: React.FC<WatchPageProps> = ({
           );
         }}
       />
+
+      {/* 5. HARIRI VIDEO (EDIT VIDEO MODAL) */}
+      {showEditModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65 dark:bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="relative w-full max-w-lg bg-white dark:bg-[#191E29] border border-slate-200 dark:border-[#262E3E] rounded-3xl shadow-2xl p-5 overflow-hidden max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-[#262E3E]">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+                  <Edit3 className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">Hariri Taarifa za Video</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEditModal(false)}
+                className="p-1.5 rounded-full text-slate-500 hover:text-slate-900 dark:text-[#A7B0C0] dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveVideoEdits} className="mt-4 space-y-3 overflow-y-auto pr-1">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] mb-1">Jina la Video</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={120}
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#FF3040]"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-[#A7B0C0]">Picha ya Mbele (Thumbnail)</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={editThumbInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleEditThumbFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => editThumbInputRef.current?.click()}
+                      className="px-2 py-1 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-purple-700 dark:text-purple-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <ImageIcon className="w-3 h-3" />
+                      <span>Pakia Picha (Simu)</span>
+                    </button>
+                    {isTeraBoxVideo && (
+                      <button
+                        type="button"
+                        onClick={handleSyncFromTeraBox}
+                        disabled={isSyncingTeraboxMeta}
+                        className="px-2 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-700 dark:text-sky-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isSyncingTeraboxMeta ? 'animate-spin' : ''}`} />
+                        <span>Sasisha Muda & Cover</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {editThumbnailUrl && (
+                  <div className="mb-2 flex items-center gap-2.5 p-2 rounded-xl bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E]">
+                    <img
+                      src={editThumbnailUrl}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="w-24 aspect-video rounded-lg object-cover bg-black shrink-0"
+                    />
+                    <div className="text-[11px] text-slate-600 dark:text-[#A7B0C0]">
+                      <p className="font-bold text-slate-900 dark:text-white">Hakiki ya Picha</p>
+                      <p className="font-mono text-[10px]">Muda: {formatDuration(editDurationSeconds)}</p>
+                    </div>
+                  </div>
+                )}
+
+                <input
+                  type="url"
+                  value={editThumbnailUrl.startsWith('data:image/jpeg') ? '' : editThumbnailUrl}
+                  onChange={(e) => setEditThumbnailUrl(e.target.value)}
+                  placeholder={editThumbnailUrl.startsWith('data:image/jpeg') ? 'Picha mpya kutoka simu imewekwa' : 'https://...'}
+                  className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-1.5 text-[11px] font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#FF3040]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] mb-1">Maelezo</label>
+                <textarea
+                  rows={2}
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#FF3040]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] mb-1">Kipengele</label>
+                  <select
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value as VideoCategory)}
+                    className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#FF3040]"
+                  >
+                    {(['Muziki', 'Vichekesho', 'Habari', 'Elimu', 'Michezo', 'Teknolojia', 'Mtindo wa Maisha', 'Burudani'] as VideoCategory[]).map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] mb-1">Ufikiaji</label>
+                  <select
+                    value={editVisibility}
+                    onChange={(e) => setEditVisibility(e.target.value as 'public' | 'unlisted' | 'private')}
+                    className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#FF3040]"
+                  >
+                    <option value="public">Hadharani (Public)</option>
+                    <option value="unlisted">Bila Orodha (Unlisted)</option>
+                    <option value="private">Binafsi (Private)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] mb-1">Muda (Sekunde)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={editDurationSeconds}
+                    onChange={(e) => setEditDurationSeconds(Math.max(0, parseInt(e.target.value || '0', 10) || 0))}
+                    className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#FF3040]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-[#A7B0C0] mb-1">Lebo (Tags)</label>
+                  <input
+                    type="text"
+                    value={editTagsCsv}
+                    onChange={(e) => setEditTagsCsv(e.target.value)}
+                    className="w-full bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#FF3040]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEditModal(false)}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] text-xs font-bold text-slate-700 dark:text-white cursor-pointer"
+                >
+                  Ghairi
+                </button>
+                <button
+                  type="submit"
+                  className="flex-[2] py-2.5 rounded-xl bg-[#FF3040] hover:bg-[#E02635] text-xs font-extrabold text-white shadow-lg shadow-[#FF3040]/25 cursor-pointer"
+                >
+                  Hifadhi Mabadiliko
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
     </div>
   );

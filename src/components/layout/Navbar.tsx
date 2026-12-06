@@ -127,7 +127,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const isCreator = Boolean(profile && (role === 'creator' || profile.channelId));
 
   return (
-    <header className="sticky top-0 z-40 w-full border-b border-slate-200 dark:border-[#262E3E] bg-white/95 dark:bg-[#10131B]/95 backdrop-blur-md px-2.5 sm:px-6 py-2 sm:py-2.5 md:min-h-[64px] transition-colors">
+    <header className="sticky top-0 z-40 w-full border-b border-slate-200 dark:border-[#262E3E] bg-white/95 dark:bg-[#10131B]/95 backdrop-blur-md px-2.5 sm:px-4 py-2 sm:py-2.5 md:min-h-[64px] transition-colors">
       {/* Row 1: Primary Top Navigation Bar */}
       <div className="flex items-center justify-between gap-1.5 sm:gap-2 lg:gap-4 w-full min-w-0">
         
