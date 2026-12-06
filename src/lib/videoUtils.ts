@@ -173,7 +173,41 @@ export function parseVideoSource(rawUrl: string): ParsedVideoSource {
     };
   }
 
-  // 9. Google Drive View link conversion to stream/download
+  // 9. TeraBox Cloud Storage Share Link or Local TeraBox Stream/HLS Proxy
+  if (url.startsWith('/api/terabox/stream') || url.startsWith('/api/terabox/hls')) {
+    return {
+      originalUrl: rawUrl,
+      sourceType: 'direct',
+      providerName: 'TeraBox',
+      streamUrl: url,
+      isEmbeddable: false
+    };
+  }
+
+  try {
+    const parsedHost = new URL(url).hostname.toLowerCase();
+    const isTeraBoxHost = /(?:^|\.)(?:terabox\.app|terabox\.com|teraboxapp\.com|1024terabox\.com|1024tera\.com|1024tera\.cn|dubox\.com|teraboxshare\.com|teraboxlink\.com|terasharelink\.com|terasharefile\.com|teraboxurl\.com|freeterabox\.com|mirrobox\.com|nephobox\.com|4funbox\.com|momerybox\.com|tibibox\.com)$/i.test(parsedHost);
+    if (isTeraBoxHost) {
+      const tbUrl = new URL(url);
+      const surl =
+        tbUrl.searchParams.get('surl') ||
+        (tbUrl.pathname.match(/\/s\/([a-zA-Z0-9_-]+)/)?.[1] ?? '');
+      if (surl) {
+        return {
+          originalUrl: rawUrl,
+          sourceType: 'direct',
+          providerName: 'TeraBox',
+          videoId: surl,
+          streamUrl: `/api/terabox/stream?url=${encodeURIComponent(url)}`,
+          isEmbeddable: false
+        };
+      }
+    }
+  } catch {
+    // Ignore invalid URL parse and continue fallback chain
+  }
+
+  // 10. Google Drive View link conversion to stream/download
   if (url.includes('drive.google.com/file/d/')) {
     const fileIdMatch = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
     if (fileIdMatch && fileIdMatch[1]) {
@@ -187,7 +221,7 @@ export function parseVideoSource(rawUrl: string): ParsedVideoSource {
     }
   }
 
-  // 10. Direct video URL (MP4, WebM, HLS m3u8, Cloudinary, AWS S3, etc.)
+  // 11. Direct video URL (MP4, WebM, HLS m3u8, Cloudinary, AWS S3, etc.)
   const isDirectFile = /\.(mp4|webm|m3u8|mov|ogg)($|\?)/i.test(url) || url.includes('cloudinary.com') || url.includes('r2.cloudflarestorage.com');
   if (isDirectFile) {
     return {
@@ -216,4 +250,37 @@ export function parseVideoSource(rawUrl: string): ParsedVideoSource {
     streamUrl: url,
     isEmbeddable: false
   };
+}
+
+/**
+ * Extracts the underlying TeraBox share URL from either a raw share link or our proxy URL.
+ */
+export function extractTeraBoxShareUrl(urlOrProxy: string): string | null {
+  const raw = (urlOrProxy || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('/api/terabox/stream') || raw.startsWith('/api/terabox/hls')) {
+    try {
+      const q = raw.split('?')[1] || '';
+      const inner = new URLSearchParams(q).get('url');
+      return inner ? inner.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+  const parsed = parseVideoSource(raw);
+  if (parsed.providerName === 'TeraBox') {
+    if (parsed.streamUrl.startsWith('/api/terabox/')) {
+      return extractTeraBoxShareUrl(parsed.streamUrl);
+    }
+    return raw;
+  }
+  return null;
+}
+
+export function buildTeraBoxHlsUrl(shareUrl: string, quality?: string): string {
+  const params = new URLSearchParams({ url: shareUrl });
+  if (quality && quality !== 'Auto') {
+    params.set('quality', quality);
+  }
+  return `/api/terabox/hls?${params.toString()}`;
 }

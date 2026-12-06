@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
+import Hls from 'hls.js';
 import {
   Heart,
   MessageCircle,
@@ -25,7 +26,7 @@ import { useVideo } from '../context/VideoContext';
 import { useAuth } from '../context/AuthContext';
 import { formatViews, formatRelativeTime } from '../lib/i18n';
 import { GiftModal } from '../components/gifts/GiftModal';
-import { parseVideoSource } from '../lib/videoUtils';
+import { parseVideoSource, extractTeraBoxShareUrl, buildTeraBoxHlsUrl } from '../lib/videoUtils';
 import { createAvatarSvgDataUri, createThumbnailSvgDataUri } from '../lib/mediaPlaceholders';
 
 interface ShortsPageProps {
@@ -72,6 +73,7 @@ export const ShortsPage: React.FC<ShortsPageProps> = ({
   const [commentText, setCommentText] = useState<string>('');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [showHeartBurst, setShowHeartBurst] = useState<boolean>(false);
+  const [shortHlsFallback, setShortHlsFallback] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -103,6 +105,21 @@ export const ShortsPage: React.FC<ShortsPageProps> = ({
 
   const safeIndex = filteredShorts.length > 0 ? Math.min(currentIndex, filteredShorts.length - 1) : 0;
   const currentShort = filteredShorts[safeIndex];
+  const parsedShortSource = useMemo(
+    () => (currentShort?.videoUrl ? parseVideoSource(currentShort.videoUrl) : null),
+    [currentShort?.videoUrl]
+  );
+  const shortTbShare = useMemo(
+    () =>
+      currentShort && parsedShortSource?.providerName === 'TeraBox'
+        ? extractTeraBoxShareUrl(parsedShortSource.streamUrl || currentShort.videoUrl)
+        : null,
+    [currentShort, parsedShortSource]
+  );
+  const shortHlsUrl =
+    shortTbShare && !shortHlsFallback
+      ? buildTeraBoxHlsUrl(shortTbShare, isDataSaver ? '360p' : '720p')
+      : null;
 
   // Reset per-short UI state when active Short changes & record in watch history
   useEffect(() => {
@@ -110,6 +127,7 @@ export const ShortsPage: React.FC<ShortsPageProps> = ({
     setIsCaptionExpanded(false);
     setShowMoreMenu(false);
     setShowCommentsSheet(false);
+    setShortHlsFallback(false);
     setIsPlaying(true);
     if (currentShort?.id) {
       addToWatchHistory(currentShort);
@@ -117,10 +135,47 @@ export const ShortsPage: React.FC<ShortsPageProps> = ({
     }
   }, [currentShort?.id, profile?.uid]);
 
+  // Attach hls.js for fast TeraBox Short streaming (fallback to MP4 if HLS unavailable)
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || !shortHlsUrl || !currentShort) return;
+    let destroyed = false;
+    let hls: Hls | null = null;
+    if (Hls.isSupported()) {
+      hls = new Hls({ enableWorker: true, maxBufferLength: 20 });
+      hls.loadSource(shortHlsUrl);
+      hls.attachMedia(vid);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (destroyed) return;
+        vid.muted = isMuted;
+        vid.play()
+          .then(() => setIsPlaying(true))
+          .catch(() => {
+            vid.muted = true;
+            setIsMuted(true);
+            vid.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
+          });
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (destroyed || !data.fatal) return;
+        hls?.destroy();
+        hls = null;
+        setShortHlsFallback(true);
+      });
+    } else if (!vid.canPlayType('application/vnd.apple.mpegurl')) {
+      setShortHlsFallback(true);
+    }
+    return () => {
+      destroyed = true;
+      if (hls) hls.destroy();
+    };
+  }, [currentShort?.id, shortHlsUrl]);
+
   // Safe autoplay helper with instant muted fallback if browser blocks unmuted autoplay
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !currentShort) return;
+    if (shortHlsUrl && Hls.isSupported()) return;
     vid.currentTime = 0;
     vid.muted = isMuted;
     const playPromise = vid.play();
@@ -138,7 +193,7 @@ export const ShortsPage: React.FC<ShortsPageProps> = ({
             .catch(() => setIsPlaying(false));
         });
     }
-  }, [currentShort?.id]);
+  }, [currentShort?.id, shortHlsUrl]);
 
   // Keep native audio state synced
   useEffect(() => {
@@ -519,11 +574,15 @@ export const ShortsPage: React.FC<ShortsPageProps> = ({
             ) : (
               <video
                 ref={videoRef}
-                key={currentShort.id}
+                key={`${currentShort.id}-${shortHlsUrl ? 'hls' : 'direct'}`}
                 src={
-                  parseVideoSource(currentShort.videoUrl).sourceType === 'direct'
-                    ? parseVideoSource(currentShort.videoUrl).streamUrl || currentShort.videoUrl
-                    : currentShort.videoUrl
+                  shortHlsUrl
+                    ? Hls.isSupported()
+                      ? undefined
+                      : shortHlsUrl
+                    : parsedShortSource?.sourceType === 'direct'
+                      ? parsedShortSource.streamUrl || currentShort.videoUrl
+                      : currentShort.videoUrl
                 }
                 poster={currentShort.thumbnailUrl}
                 preload={isDataSaver ? 'metadata' : 'auto'}
@@ -541,6 +600,7 @@ export const ShortsPage: React.FC<ShortsPageProps> = ({
                   }
                 }}
                 onError={() => {
+                  if (shortHlsUrl) return;
                   setIsPlaying(false);
                 }}
                 className="relative z-[1] w-full h-full object-cover cursor-pointer"

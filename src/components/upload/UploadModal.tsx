@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import Hls from 'hls.js';
 import { 
   X, 
   UploadCloud, 
@@ -25,9 +26,16 @@ import { useAuth } from '../../context/AuthContext';
 import { useVideo } from '../../context/VideoContext';
 import { VideoCategory, VideoItem } from '../../types';
 import { translations } from '../../lib/i18n';
-import { parseVideoSource, ParsedVideoSource, extractIframeSrc } from '../../lib/videoUtils';
+import {
+  parseVideoSource,
+  ParsedVideoSource,
+  extractIframeSrc,
+  extractTeraBoxShareUrl,
+  buildTeraBoxHlsUrl,
+} from '../../lib/videoUtils';
 import { createThumbnailSvgDataUri } from '../../lib/mediaPlaceholders';
 import { SeoTagSuggesterBar } from '../studio/SeoTrendsStudio';
+import { auth } from '../../lib/firebase';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -67,9 +75,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [videoLink, setVideoLink] = useState<string>('');
   const [parsedSource, setParsedSource] = useState<ParsedVideoSource | null>(null);
   const [showLinkTestPlayer, setShowLinkTestPlayer] = useState<boolean>(false);
+  const [teraboxResolving, setTeraboxResolving] = useState<boolean>(false);
+  const [teraboxStatusNote, setTeraboxStatusNote] = useState<string | null>(null);
+  const [teraboxDuration, setTeraboxDuration] = useState<number | null>(null);
+  const testVideoRef = useRef<HTMLVideoElement>(null);
 
-  // Video Provider selection: 'cloudinary' | 'cloudflare'
-  const [selectedProvider, setSelectedProvider] = useState<'cloudinary' | 'cloudflare'>('cloudinary');
+  // Video Provider selection: 'terabox' | 'cloudinary' | 'cloudflare'
+  const [selectedProvider, setSelectedProvider] = useState<'terabox' | 'cloudinary' | 'cloudflare'>('cloudinary');
+  const [teraboxConnected, setTeraboxConnected] = useState<boolean>(false);
   const [cloudinaryConfigured, setCloudinaryConfigured] = useState<boolean>(true);
   const [showCloudinarySetup, setShowCloudinarySetup] = useState<boolean>(false);
   const [cloudName, setCloudName] = useState<string>('ecsswynm');
@@ -78,7 +91,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [apiSecret, setApiSecret] = useState<string>('');
   const [isSavingCloudinary, setIsSavingCloudinary] = useState<boolean>(false);
 
-  // Check Cloudinary status from server
+  // Check Cloudinary & TeraBox storage status from server
   useEffect(() => {
     if (isOpen) {
       fetch('/api/cloudinary/config')
@@ -87,6 +100,17 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           if (data.cloudName) setCloudName(data.cloudName);
           if (data.uploadPreset) setUploadPreset(data.uploadPreset);
           setCloudinaryConfigured(true);
+        })
+        .catch(() => {});
+
+      fetch('/api/terabox/status')
+        .then(res => res.json())
+        .then(data => {
+          const isReady = Boolean(data?.connected);
+          setTeraboxConnected(isReady);
+          if (isReady) {
+            setSelectedProvider('terabox');
+          }
         })
         .catch(() => {});
     }
@@ -98,6 +122,59 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       setUploadMode('file');
     }
   }, [isAdmin, uploadMode]);
+
+  // Fast HLS streaming preview for TeraBox links inside UploadModal
+  useEffect(() => {
+    const vid = testVideoRef.current;
+    if (!showLinkTestPlayer || !vid || parsedSource?.sourceType !== 'direct' || !parsedSource.streamUrl) {
+      return;
+    }
+    const tbShare =
+      parsedSource.providerName === 'TeraBox'
+        ? extractTeraBoxShareUrl(parsedSource.streamUrl || videoLink)
+        : null;
+    const hlsUrl = tbShare
+      ? buildTeraBoxHlsUrl(tbShare, '480p')
+      : /\.m3u8($|\?)/i.test(parsedSource.streamUrl)
+        ? parsedSource.streamUrl
+        : null;
+
+    if (!hlsUrl) {
+      vid.src = parsedSource.streamUrl;
+      vid.play().catch(() => {});
+      return;
+    }
+
+    let destroyed = false;
+    let hls: Hls | null = null;
+    if (Hls.isSupported()) {
+      hls = new Hls({ enableWorker: true, maxBufferLength: 20 });
+      hls.loadSource(hlsUrl);
+      hls.attachMedia(vid);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!destroyed) vid.play().catch(() => {});
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (destroyed || !data.fatal) return;
+        hls?.destroy();
+        hls = null;
+        vid.src = parsedSource.streamUrl;
+        vid.load();
+        vid.play().catch(() => {});
+      });
+    } else if (vid.canPlayType('application/vnd.apple.mpegurl')) {
+      vid.src = hlsUrl;
+      vid.play().catch(() => {});
+    } else {
+      vid.src = parsedSource.streamUrl;
+      vid.play().catch(() => {});
+    }
+
+    return () => {
+      destroyed = true;
+      if (hls) hls.destroy();
+    };
+  }, [showLinkTestPlayer, parsedSource?.streamUrl, parsedSource?.providerName, parsedSource?.sourceType, videoLink]);
 
   if (!isOpen) return null;
 
@@ -176,11 +253,19 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       if (extracted) {
         cleanUrl = extracted;
       }
+    } else if (!/^https?:\/\//i.test(cleanUrl)) {
+      const urlMatch = cleanUrl.match(/https?:\/\/[^\s"'<>]+/i);
+      if (urlMatch && urlMatch[0]) {
+        cleanUrl = urlMatch[0].trim();
+      }
     }
     setVideoLink(cleanUrl);
     setErrorMsg(null);
+    setTeraboxStatusNote(null);
+    setTeraboxDuration(null);
     if (!cleanUrl) {
       setParsedSource(null);
+      setTeraboxResolving(false);
       return;
     }
     const parsed = parseVideoSource(cleanUrl);
@@ -199,6 +284,33 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           setTitle('Video Mpya ya Tazama');
         }
       }
+    } else if (parsed.providerName === 'TeraBox') {
+      setTeraboxResolving(true);
+      fetch('/api/terabox/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: cleanUrl })
+      })
+        .then(r => r.json())
+        .then(tb => {
+          if (tb?.success) {
+            if (tb.title && !title) setTitle(tb.title);
+            if (tb.thumbnailUrl && (!thumbnailUrl || thumbnailUrl.startsWith('data:image/svg+xml'))) {
+              setThumbnailUrl(tb.thumbnailUrl);
+            }
+            if (typeof tb.durationSeconds === 'number' && tb.durationSeconds > 0) {
+              setTeraboxDuration(Math.round(tb.durationSeconds));
+            }
+            const sizeMb = tb.sizeBytes ? ` (${(tb.sizeBytes / (1024 * 1024)).toFixed(1)} MB)` : '';
+            setTeraboxStatusNote(`Faili limeunganishwa: ${tb.filename || tb.title}${sizeMb}`);
+          } else if (tb?.error) {
+            setTeraboxStatusNote(tb.error);
+          }
+        })
+        .catch(() => {
+          setTeraboxStatusNote('Kiungo cha TeraBox kimetambuliwa — kitajaribiwa wakati wa kucheza.');
+        })
+        .finally(() => setTeraboxResolving(false));
     } else if (parsed.sourceType === 'embed') {
       if (!title) {
         if (cleanUrl.includes('luciferdonghua.in')) {
@@ -261,10 +373,41 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         const parsed = parseVideoSource(videoLink.trim());
         let finalVideoUrl = parsed.streamUrl || videoLink.trim();
         let finalThumbUrl = thumbnailUrl || parsed.suggestedThumbnail || createThumbnailSvgDataUri(title || 'Tazama Video', category);
-        let duration = isShort ? 45 : 360;
+        let duration = teraboxDuration || (isShort ? 45 : 360);
+
+        if (parsed.providerName === 'TeraBox') {
+          try {
+            const tbRes = await fetch('/api/terabox/resolve', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ url: videoLink.trim() }),
+            });
+            const tbData = await tbRes.json().catch(() => ({}));
+            if (!tbRes.ok || !tbData?.success) {
+              setStep('details');
+              setUploadProgress(0);
+              setErrorMsg(
+                tbData?.error ||
+                  'Kiungo hiki cha TeraBox hakikuweza kuthibitishwa kwa ajili ya kucheza video.'
+              );
+              return;
+            }
+            if (tbData.streamProxyUrl) {
+              finalVideoUrl = tbData.streamProxyUrl;
+            }
+            if (tbData.thumbnailUrl && (!finalThumbUrl || finalThumbUrl.startsWith('data:image/svg+xml'))) {
+              finalThumbUrl = tbData.thumbnailUrl;
+            }
+            if (typeof tbData.durationSeconds === 'number' && tbData.durationSeconds > 0) {
+              duration = Math.round(tbData.durationSeconds);
+            }
+          } catch {
+            // Continue with /api/terabox/stream fallback if resolve network check timed out
+          }
+        }
 
         // If Cloudinary is selected and it's a direct file (e.g. mp4/webm), Cloudinary can pull remote URLs directly:
-        if (selectedProvider === 'cloudinary' && parsed.sourceType === 'direct' && (videoLink.includes('.mp4') || videoLink.includes('.webm') || videoLink.includes('.mov'))) {
+        if (selectedProvider === 'cloudinary' && parsed.sourceType === 'direct' && parsed.providerName !== 'TeraBox' && (videoLink.includes('.mp4') || videoLink.includes('.webm') || videoLink.includes('.mov'))) {
           try {
             const targetCloud = cloudName || 'ecsswynm';
             const targetPreset = uploadPreset || 'malimai12';
@@ -311,6 +454,71 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       }
 
       // 2. LOCAL FILE UPLOAD PIPELINE
+      if (selectedProvider === 'terabox') {
+        if (!selectedFile) {
+          setStep('details');
+          setErrorMsg('Tafadhali chagua faili la video kutoka kwenye kifaa chako.');
+          return;
+        }
+        const MAX_TERABOX_BYTES = 150 * 1024 * 1024;
+        if (selectedFile.size > MAX_TERABOX_BYTES) {
+          setStep('details');
+          setErrorMsg('Faili linazidi MB 150 kwa upakiaji wa moja kwa moja. Chagua faili dogo au tumia Linki ya TeraBox.');
+          return;
+        }
+
+        const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/terabox/upload');
+        xhr.setRequestHeader('Content-Type', selectedFile.type || 'application/octet-stream');
+        xhr.setRequestHeader('X-File-Name', encodeURIComponent(selectedFile.name || 'video.mp4'));
+        xhr.setRequestHeader('X-Creator-Uid', profile?.uid || 'creator-tz');
+        if (idToken) {
+          xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+        }
+
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable) {
+            // Reserve 80% for browser->server upload and 20% for server->TeraBox sync
+            const pct = Math.min(82, Math.round((evt.loaded / evt.total) * 82));
+            setUploadProgress(Math.max(10, pct));
+          }
+        };
+
+        xhr.onload = () => {
+          let tbRes: any = null;
+          try {
+            tbRes = JSON.parse(xhr.responseText);
+          } catch {}
+
+          if (xhr.status >= 200 && xhr.status < 300 && tbRes?.success && tbRes?.streamUrl) {
+            setUploadProgress(100);
+            setStep('processing');
+            setTimeout(() => {
+              completeRegistration(
+                String(tbRes.fsId || `tb-${Date.now()}`),
+                tbRes.streamUrl,
+                thumbnailUrl,
+                isShort ? 45 : 360
+              );
+            }, 600);
+          } else {
+            setStep('details');
+            setUploadProgress(0);
+            setErrorMsg(tbRes?.error || 'Imeshindwa kupakia video kwenda TeraBox. Jaribu tena au tumia Cloudinary.');
+          }
+        };
+
+        xhr.onerror = () => {
+          setStep('details');
+          setUploadProgress(0);
+          setErrorMsg('Hitilafu ya mtandao wakati wa kupakia faili kwenda TeraBox.');
+        };
+
+        xhr.send(selectedFile);
+        return;
+      }
+
       if (selectedProvider === 'cloudinary') {
         // Cloudinary upload pipeline
         let videoUrl = 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4';
@@ -485,10 +693,26 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           </button>
         </div>
 
-        {/* Video Provider Selector Pills - Admin Only */}
-        {isAdmin && (
+        {/* Video Provider Selector Pills - Available to all users when TeraBox is connected */}
+        {(isAdmin || teraboxConnected) && (
           <div className="mt-3 p-2 rounded-2xl bg-slate-50 dark:bg-[#10131B] border border-slate-200 dark:border-[#262E3E] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+              {teraboxConnected && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedProvider('terabox')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 ${
+                    selectedProvider === 'terabox'
+                      ? 'bg-sky-600 text-white shadow-md'
+                      : 'text-slate-600 dark:text-[#A7B0C0] hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>TeraBox Cloud</span>
+                  <CheckCircle2 className="w-3 h-3 text-[#16C784]" />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setSelectedProvider('cloudinary')}
@@ -503,21 +727,30 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 {cloudinaryConfigured && <CheckCircle2 className="w-3 h-3 text-[#16C784]" />}
               </button>
 
-              <button
-                type="button"
-                onClick={() => setSelectedProvider('cloudflare')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 ${
-                  selectedProvider === 'cloudflare'
-                    ? 'bg-orange-600 text-white shadow-md'
-                    : 'text-slate-600 dark:text-[#A7B0C0] hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Cloudflare</span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedProvider('cloudflare')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 ${
+                    selectedProvider === 'cloudflare'
+                      ? 'bg-orange-600 text-white shadow-md'
+                      : 'text-slate-600 dark:text-[#A7B0C0] hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Cloudflare</span>
+                </button>
+              )}
             </div>
 
-            {selectedProvider === 'cloudinary' && (
+            {selectedProvider === 'terabox' && (
+              <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] text-sky-700 dark:text-sky-300 font-semibold bg-sky-500/10 border border-sky-500/30 px-2.5 py-1 rounded-xl truncate">
+                <CheckCircle2 className="w-3 h-3 shrink-0 text-[#16C784]" />
+                <span className="truncate">Hifadhi ya Moja kwa Moja: TeraBox</span>
+              </div>
+            )}
+
+            {isAdmin && selectedProvider === 'cloudinary' && (
               <div className="flex items-center justify-between sm:justify-end gap-1.5 pt-1 sm:pt-0 border-t sm:border-t-0 border-slate-200 dark:border-[#262E3E]">
                 <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] text-emerald-700 dark:text-[#16C784] font-semibold bg-emerald-500/10 border border-emerald-500/30 dark:border-[#16C784]/30 px-2 py-1 rounded-xl truncate">
                   <CheckCircle2 className="w-3 h-3 shrink-0" />
@@ -717,6 +950,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     <span className="px-1.5 py-0.5 rounded bg-blue-500/15 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300 font-mono font-bold border border-blue-500/30">Streamtape</span>
                     <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 dark:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 font-mono font-bold border border-cyan-500/30">DoodStream</span>
                     <span className="px-1.5 py-0.5 rounded bg-amber-500/15 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 font-mono font-bold border border-amber-500/30">Filemoon</span>
+                    <span className="px-1.5 py-0.5 rounded bg-sky-500/15 dark:bg-sky-500/20 text-sky-700 dark:text-sky-300 font-mono font-bold border border-sky-500/30">TeraBox</span>
                     <span className="px-1.5 py-0.5 rounded bg-red-500/15 dark:bg-red-500/20 text-red-700 dark:text-red-300 font-mono font-semibold">YouTube</span>
                     <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#232A39] border border-slate-200 dark:border-transparent text-slate-700 dark:text-white/90 font-mono">MP4 / HLS (.m3u8)</span>
                     <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#232A39] border border-slate-200 dark:border-transparent text-emerald-700 dark:text-[#16C784] font-mono">&lt;iframe&gt; Embed Code</span>
@@ -731,7 +965,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           {parsedSource.sourceType === 'youtube' && 'Video ya YouTube Imetambuliwa (Picha ya jalada imewekwa)'}
                           {parsedSource.sourceType === 'vimeo' && 'Video ya Vimeo Imetambuliwa'}
                           {parsedSource.sourceType === 'embed' && `${parsedSource.providerName || 'Streaming Embed'} Imetambuliwa Kikamilifu (Iframe Player)`}
-                          {parsedSource.sourceType === 'direct' && 'Faili la Video Mtandaoni Limethibitishwa'}
+                          {parsedSource.sourceType === 'direct' && parsedSource.providerName === 'TeraBox' && 'Kiungo cha TeraBox Imetambuliwa (Direct Stream)'}
+                          {parsedSource.sourceType === 'direct' && parsedSource.providerName !== 'TeraBox' && 'Faili la Video Mtandaoni Limethibitishwa'}
                         </span>
                         <button
                           type="button"
@@ -742,6 +977,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           <span>{showLinkTestPlayer ? 'Ficha Hakiki' : 'Hakiki Video'}</span>
                         </button>
                       </div>
+                      {parsedSource.providerName === 'TeraBox' && (teraboxResolving || teraboxStatusNote) && (
+                        <p className="text-[11px] text-slate-600 dark:text-[#A7B0C0]">
+                          {teraboxResolving ? 'Inachunguza faili la TeraBox...' : teraboxStatusNote}
+                        </p>
+                      )}
 
                       {/* Small Live Preview */}
                       {showLinkTestPlayer && (
@@ -772,9 +1012,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                             />
                           ) : parsedSource.streamUrl ? (
                             <video
-                              src={parsedSource.streamUrl}
+                              ref={testVideoRef}
                               controls
                               autoPlay
+                              playsInline
                               onError={() => {
                                 console.warn('Test video failed to load');
                               }}

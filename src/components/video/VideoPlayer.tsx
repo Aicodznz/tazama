@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
+import Hls from 'hls.js';
 import { 
   Play, 
   Pause, 
@@ -26,7 +27,7 @@ import { formatDuration } from '../../lib/i18n';
 import { useVideo } from '../../context/VideoContext';
 import { useAuth } from '../../context/AuthContext';
 import { createAvatarSvgDataUri, createThumbnailSvgDataUri } from '../../lib/mediaPlaceholders';
-import { parseVideoSource } from '../../lib/videoUtils';
+import { parseVideoSource, extractTeraBoxShareUrl, buildTeraBoxHlsUrl } from '../../lib/videoUtils';
 import { getVideoScenes, getActiveSceneForTime } from '../../lib/videoScenes';
 import { VideoSettingsSheet } from './VideoSettingsSheet';
 import {
@@ -117,6 +118,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
   const [sleepRemainingSeconds, setSleepRemainingSeconds] = useState<number | null>(null);
   const [corsFallback, setCorsFallback] = useState<boolean>(false);
+  const [teraboxFallbackToMp4, setTeraboxFallbackToMp4] = useState<boolean>(false);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
+  const hlsRef = useRef<Hls | null>(null);
   const pendingSeekRestoreRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
 
   // Web Audio nodes refs for Stable Volume (DynamicsCompressor) + Voice Boost (Peaking EQ)
@@ -129,6 +133,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const [hasRecordedView, setHasRecordedView] = useState<boolean>(false);
   const [videoError, setVideoError] = useState<boolean>(false);
+  const [videoErrorDetail, setVideoErrorDetail] = useState<string | null>(null);
   const [ambientImgError, setAmbientImgError] = useState<boolean>(false);
   const [showControls, setShowControls] = useState<boolean>(true);
   const controlsTimeoutRef = useRef<any>(null);
@@ -227,12 +232,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               isDataSaver
             )
           : '';
-  const shouldUseCors = !corsFallback && isCorsFriendlyVideoUrl(rawDirectStreamUrl);
+  const teraboxShareUrl =
+    !isEmbedVideo && !isAdPlaying && !cachedOfflineUrl && parsedSource.providerName === 'TeraBox'
+      ? extractTeraBoxShareUrl(parsedSource.streamUrl || video.videoUrl)
+      : null;
+  const hlsQualityHint = isDataSaver ? '360p' : selectedQuality;
+  const tbHlsUrl = teraboxShareUrl ? buildTeraBoxHlsUrl(teraboxShareUrl, hlsQualityHint) : null;
+  const activeHlsUrl =
+    !isEmbedVideo && !isAdPlaying && !cachedOfflineUrl
+      ? tbHlsUrl && !teraboxFallbackToMp4
+        ? tbHlsUrl
+        : /\.m3u8($|\?)/i.test(rawDirectStreamUrl) && Hls.isSupported()
+          ? rawDirectStreamUrl
+          : null
+      : null;
+  const useHlsPlayback = Boolean(activeHlsUrl);
+  const isSameOriginStream =
+    rawDirectStreamUrl.startsWith('/') ||
+    (typeof window !== 'undefined' && rawDirectStreamUrl.startsWith(window.location.origin));
+  const shouldUseCors = !isSameOriginStream && !corsFallback && isCorsFriendlyVideoUrl(rawDirectStreamUrl);
 
   // Real Web Audio API Processing: Stable Volume (DynamicsCompressor) + Voice Boost (Vocal EQ)
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || isEmbedVideo || !shouldUseCors) return;
+    if (!el || isEmbedVideo || (!shouldUseCors && !isSameOriginStream)) return;
     if (!stableVolume && !voiceBoost && !audioCtxRef.current) return;
 
     try {
@@ -326,10 +349,90 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => clearInterval(interval);
   }, [sleepTimerMode, language]);
 
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !activeHlsUrl || isEmbedVideo || isAdPlaying) return;
+
+    let destroyed = false;
+    let hls: Hls | null = null;
+
+    if (Hls.isSupported()) {
+      hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        startLevel: -1,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(activeHlsUrl);
+      hls.attachMedia(el);
+
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (destroyed) return;
+        setVideoError(false);
+        setVideoErrorDetail(null);
+        el.playbackRate = playbackSpeed;
+
+        const restore = pendingSeekRestoreRef.current;
+        if (restore) {
+          pendingSeekRestoreRef.current = null;
+          try {
+            el.currentTime = restore.time;
+          } catch {}
+          if (restore.shouldPlay) {
+            el.play().then(() => setIsPlaying(true)).catch(() => {});
+          }
+          return;
+        }
+
+        if (autoPlay) {
+          el.play()
+            .then(() => setIsPlaying(true))
+            .catch(() => {
+              el.muted = true;
+              setIsMuted(true);
+              el.play()
+                .then(() => setIsPlaying(true))
+                .catch(() => setIsPlaying(false));
+            });
+        }
+      });
+
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (destroyed || !data.fatal) return;
+        console.warn('HLS fatal error:', data.type, data.details);
+        hls?.destroy();
+        hlsRef.current = null;
+        if (tbHlsUrl && !teraboxFallbackToMp4) {
+          setTeraboxFallbackToMp4(true);
+        } else {
+          setVideoError(true);
+          setIsPlaying(false);
+        }
+      });
+    } else if (!el.canPlayType('application/vnd.apple.mpegurl') && tbHlsUrl && !teraboxFallbackToMp4) {
+      setTeraboxFallbackToMp4(true);
+    }
+
+    return () => {
+      destroyed = true;
+      if (hls) {
+        hls.destroy();
+      }
+      if (hlsRef.current === hls) {
+        hlsRef.current = null;
+      }
+    };
+  }, [activeHlsUrl, video.id, isAdPlaying, isEmbedVideo, cachedOfflineUrl, teraboxFallbackToMp4, corsFallback, retryNonce]);
+
   // Initialize Ad check when video changes (VIP users are ad-free) + record Watch History immediately
   useEffect(() => {
     setVideoError(false);
+    setVideoErrorDetail(null);
     setCorsFallback(false);
+    setTeraboxFallbackToMp4(false);
+    setRetryNonce(0);
     setAmbientImgError(false);
     setHasRecordedView(false);
     setHasShownAdForVideo(false);
@@ -433,7 +536,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setIsAdPlaying(false);
     setActiveAd(null);
     setHasShownAdForVideo(true);
-    if (parsedSource.sourceType === 'direct' && videoRef.current) {
+    if (!tbHlsUrl && parsedSource.sourceType === 'direct' && videoRef.current) {
       videoRef.current.src = parsedSource.streamUrl || video.videoUrl;
       videoRef.current.load();
       videoRef.current.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
@@ -631,7 +734,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const togglePlay = () => {
     if (!videoRef.current) return;
-    if (isPlaying) {
+    const isActuallyPlaying = !videoRef.current.paused && !videoRef.current.ended;
+    if (isActuallyPlaying) {
       videoRef.current.pause();
       setIsPlaying(false);
     } else {
@@ -1093,9 +1197,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
 
           <video
+            key={`${video.id}-${isAdPlaying && activeAd ? activeAd.id : 'main'}-${corsFallback ? 'nocors' : 'cors'}-${useHlsPlayback ? 'hls' : 'direct'}-${retryNonce}`}
             ref={videoRef}
-            src={rawDirectStreamUrl}
-            crossOrigin={shouldUseCors ? 'anonymous' : undefined}
+            src={
+              useHlsPlayback
+                ? Hls.isSupported()
+                  ? undefined
+                  : activeHlsUrl || undefined
+                : rawDirectStreamUrl
+            }
+            crossOrigin={useHlsPlayback ? undefined : shouldUseCors ? 'anonymous' : undefined}
             poster={isAdPlaying && activeAd ? undefined : video.thumbnailUrl}
             preload={
               isDataSaver || selectedQuality === '240p' || selectedQuality === '144p'
@@ -1110,6 +1221,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             onSeeked={handleVideoSeeked}
             onEnded={handleVideoEnded}
             onError={(e) => {
+              if (useHlsPlayback) return;
               if (shouldUseCors && !corsFallback) {
                 setCorsFallback(true);
                 setVideoError(false);
@@ -1119,6 +1231,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               setVideoError(true);
               setIsPlaying(false);
               stopHeartbeatLoop();
+              if (parsedSource.providerName === 'TeraBox') {
+                const targetUrl = extractTeraBoxShareUrl(rawDirectStreamUrl || video.videoUrl) || video.videoUrl;
+                fetch('/api/terabox/resolve', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ url: targetUrl, refresh: true }),
+                })
+                  .then((r) => r.json())
+                  .then((d) => {
+                    if (d && !d.success && d.error) {
+                      setVideoErrorDetail(d.error);
+                    }
+                  })
+                  .catch(() => {});
+              }
             }}
             onClick={handleVideoSurfaceClick}
             onDoubleClick={toggleFullscreen}
@@ -1139,16 +1266,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <div className="space-y-1">
             <h4 className="text-sm font-bold text-white">Hitilafu ya Chanzo cha Video</h4>
             <p className="text-xs text-[#A7B0C0] max-w-sm">
-              Faili la video hii haliwezi kuchezwa moja kwa moja au bado linachakatwa na seva.
+              {videoErrorDetail || 'Faili la video hii haliwezi kuchezwa moja kwa moja au bado linachakatwa na seva.'}
             </p>
           </div>
           <button
             onClick={() => {
               setVideoError(false);
-              if (videoRef.current) {
-                videoRef.current.load();
-                videoRef.current.play().catch(() => {});
-              }
+              setVideoErrorDetail(null);
+              setTeraboxFallbackToMp4(false);
+              setRetryNonce((n) => n + 1);
             }}
             className="px-4 py-2 rounded-xl bg-[#FF3040] hover:bg-[#E02635] text-white text-xs font-bold transition-all shadow-lg shadow-[#FF3040]/30"
           >
@@ -1417,40 +1543,40 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* Center Video Controls: 10s Rewind, Big Center Play/Pause, 10s Fast-Forward */}
       {!isAdPlaying && !isEmbedVideo && (
         <div 
-          className={`absolute inset-0 flex items-center justify-center gap-7 sm:gap-14 pointer-events-none transition-opacity duration-300 z-20 ${
+          className={`absolute inset-0 flex items-center justify-center gap-6 sm:gap-14 pointer-events-none transition-opacity duration-300 z-20 ${
             showControls || !isPlaying ? 'opacity-100' : 'opacity-0'
           }`}
         >
           {/* 10s Rewind Circular Button */}
           <button
             onClick={handleSkipBackward}
-            className="w-12 h-12 sm:w-16 sm:h-16 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md border border-white/20 text-white flex flex-col items-center justify-center shadow-2xl pointer-events-auto cursor-pointer transition-all active:scale-90 group"
+            className="w-11 h-11 sm:w-16 sm:h-16 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md border border-white/20 text-white flex flex-col items-center justify-center shadow-2xl pointer-events-auto cursor-pointer transition-all active:scale-90 group"
             title="Rudi Nyuma Sekunde 10 (-10s)"
           >
-            <RotateCcw className="w-5 h-5 sm:w-7 sm:h-7 group-hover:-rotate-45 transition-transform" />
+            <RotateCcw className="w-4.5 h-4.5 sm:w-7 sm:h-7 group-hover:-rotate-45 transition-transform" />
             <span className="text-[9px] sm:text-[11px] font-black font-mono -mt-0.5">10</span>
           </button>
 
           {/* Big Center Play / Pause Button */}
           <button 
             onClick={togglePlay}
-            className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-black/75 hover:bg-black/95 backdrop-blur-md border-2 border-white/30 text-white flex items-center justify-center shadow-2xl pointer-events-auto cursor-pointer transform transition-all active:scale-90 hover:scale-105"
+            className="w-14 h-14 sm:w-20 sm:h-20 rounded-full bg-black/75 hover:bg-black/95 backdrop-blur-md border-2 border-white/30 text-white flex items-center justify-center shadow-2xl pointer-events-auto cursor-pointer transform transition-all active:scale-90 hover:scale-105"
             title={isPlaying ? 'Sitisha (Pause)' : 'Cheza (Play)'}
           >
             {isPlaying ? (
-              <Pause className="w-8 h-8 sm:w-10 sm:h-10 fill-white text-white" />
+              <Pause className="w-7 h-7 sm:w-10 sm:h-10 fill-white text-white" />
             ) : (
-              <Play className="w-8 h-8 sm:w-10 sm:h-10 fill-white text-white ml-1" />
+              <Play className="w-7 h-7 sm:w-10 sm:h-10 fill-white text-white ml-1" />
             )}
           </button>
 
           {/* 10s Fast-Forward Circular Button */}
           <button
             onClick={handleSkipForward}
-            className="w-12 h-12 sm:w-16 sm:h-16 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md border border-white/20 text-white flex flex-col items-center justify-center shadow-2xl pointer-events-auto cursor-pointer transition-all active:scale-90 group"
+            className="w-11 h-11 sm:w-16 sm:h-16 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md border border-white/20 text-white flex flex-col items-center justify-center shadow-2xl pointer-events-auto cursor-pointer transition-all active:scale-90 group"
             title="Nenda Mbele Sekunde 10 (+10s)"
           >
-            <RotateCw className="w-5 h-5 sm:w-7 sm:h-7 group-hover:rotate-45 transition-transform" />
+            <RotateCw className="w-4.5 h-4.5 sm:w-7 sm:h-7 group-hover:rotate-45 transition-transform" />
             <span className="text-[9px] sm:text-[11px] font-black font-mono -mt-0.5">10</span>
           </button>
         </div>
@@ -1505,6 +1631,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               } catch {}
             }
           }}
+          onTouchMove={(e) => {
+            const touch = e.touches[0];
+            if (!touch) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const offsetX = Math.max(0, Math.min(rect.width, touch.clientX - rect.left));
+            const percent = (offsetX / rect.width) * 100;
+            const time = (offsetX / rect.width) * (duration || video.durationSeconds || 100);
+            setScrubberHoverPercent(percent);
+            setScrubberHoverTime(time);
+          }}
           onMouseLeave={() => {
             setScrubberHoverPercent(null);
             setScrubberHoverTime(null);
@@ -1514,14 +1650,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               } catch {}
             }
           }}
+          onTouchEnd={() => {
+            setScrubberHoverPercent(null);
+            setScrubberHoverTime(null);
+          }}
+          onTouchCancel={() => {
+            setScrubberHoverPercent(null);
+            setScrubberHoverTime(null);
+          }}
         >
           {/* Smart Timeline Floating Hover Preview Popup */}
           {scrubberHoverPercent !== null && scrubberHoverTime !== null && (
             <div 
-              className="absolute bottom-6 pointer-events-none z-50 transform -translate-x-1/2 flex flex-col items-center animate-in fade-in zoom-in-95 duration-100"
-              style={{ left: `${Math.max(14, Math.min(86, scrubberHoverPercent))}%` }}
+              className="absolute bottom-5 sm:bottom-6 pointer-events-none z-50 transform -translate-x-1/2 flex flex-col items-center animate-in fade-in zoom-in-95 duration-100"
+              style={{ left: `${Math.max(16, Math.min(84, scrubberHoverPercent))}%` }}
             >
-              <div className="w-44 sm:w-52 aspect-video rounded-xl overflow-hidden bg-black/95 border-2 border-white/25 shadow-2xl relative ring-1 ring-black/80">
+              <div className="w-24 sm:w-40 md:w-48 aspect-video rounded-lg sm:rounded-xl overflow-hidden bg-black/95 border border-white/25 sm:border-2 shadow-2xl relative ring-1 ring-black/80">
                 <img
                   src={video.thumbnailUrl || createThumbnailSvgDataUri(video.title, video.category)}
                   alt=""
@@ -1533,7 +1677,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     hoverVideoLoaded && !hoverVideoError && !isEmbedVideo ? 'opacity-0' : 'opacity-100'
                   }`}
                 />
-                {!isEmbedVideo && !hoverVideoError && !isDataSaver && (
+                {!isEmbedVideo && !hoverVideoError && !isDataSaver && parsedSource.providerName !== 'TeraBox' && (
                   <video
                     ref={hoverVideoRef}
                     src={parsedSource.streamUrl || video.videoUrl}
@@ -1548,19 +1692,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     }`}
                   />
                 )}
-                <div className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded-md bg-black/90 backdrop-blur-md font-mono text-[10px] font-bold text-white shadow-lg border border-white/20 flex items-center gap-1">
+                <div className="absolute bottom-1 right-1 sm:bottom-1.5 sm:right-1.5 px-1.5 sm:px-2 py-0.5 rounded bg-black/90 backdrop-blur-md font-mono text-[9px] sm:text-[10px] font-bold text-white shadow-lg border border-white/20 flex items-center gap-0.5 sm:gap-1">
                   <span className="text-[#FF3040]">{formatDuration(scrubberHoverTime)}</span>
                   <span className="text-white/60">/</span>
                   <span>{formatDuration(duration || video.durationSeconds || 0)}</span>
                 </div>
-                <div className="absolute bottom-0 left-0 right-0 h-1 bg-white/20">
+                <div className="absolute bottom-0 left-0 right-0 h-0.5 sm:h-1 bg-white/20">
                   <div 
                     className="h-full bg-gradient-to-r from-[#FF3040] to-amber-400"
                     style={{ width: `${scrubberHoverPercent}%` }}
                   />
                 </div>
               </div>
-              <div className="w-2.5 h-2.5 bg-black/95 border-r border-b border-white/25 transform rotate-45 -mt-1.5 shadow" />
+              <div className="w-2 h-2 sm:w-2.5 sm:h-2.5 bg-black/95 border-r border-b border-white/25 transform rotate-45 -mt-1 sm:-mt-1.5 shadow" />
             </div>
           )}
 
@@ -1571,9 +1715,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               className="absolute top-0 left-0 bottom-0 bg-[#FF3040] rounded-full"
               style={{ width: `${progressPercentage}%` }}
             />
-            {/* Red circular dot knob (thumb) highlighted by red arrow in screenshot */}
+            {/* Red circular dot knob (thumb) */}
             <div 
-              className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-[#FF3040] shadow-md shadow-[#FF3040]/80 ring-2 ring-white pointer-events-none transform -translate-x-1/2 transition-transform duration-75 group-hover/scrubber:scale-125"
+              className="absolute top-1/2 -translate-y-1/2 w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full bg-[#FF3040] shadow-md shadow-[#FF3040]/80 ring-2 ring-white pointer-events-none transform -translate-x-1/2 transition-transform duration-75 group-hover/scrubber:scale-110 sm:group-hover/scrubber:scale-125"
               style={{ left: `${Math.min(100, Math.max(0, progressPercentage))}%` }}
             />
           </div>

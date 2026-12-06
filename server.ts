@@ -1,6 +1,9 @@
 import express from 'express';
+import http from 'http';
+import net from 'net';
 import path from 'path';
 import fs from 'fs';
+import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
@@ -221,6 +224,7 @@ function isSuspiciousBot(req: express.Request): boolean {
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
   // Capture raw body for HMAC signature verification
@@ -1555,6 +1559,1235 @@ function computeEffectiveLikesCount(video: any, allLikes: Record<string, string[
     }
   });
 
+  // ==========================================
+  // TERABOX DYNAMIC STREAMING & LINK RESOLVER
+  // ==========================================
+  const TERABOX_ALLOWED_SHARE_HOSTS = new Set([
+    'terabox.app',
+    'www.terabox.app',
+    'dm.terabox.app',
+    'terabox.com',
+    'www.terabox.com',
+    'teraboxapp.com',
+    'www.teraboxapp.com',
+    '1024terabox.com',
+    'www.1024terabox.com',
+    '1024tera.com',
+    'www.1024tera.com',
+    '1024tera.cn',
+    'www.1024tera.cn',
+    'dubox.com',
+    'www.dubox.com',
+    'teraboxshare.com',
+    'www.teraboxshare.com',
+    'teraboxlink.com',
+    'www.teraboxlink.com',
+    'terasharelink.com',
+    'www.terasharelink.com',
+    'terasharefile.com',
+    'www.terasharefile.com',
+    'teraboxurl.com',
+    'www.teraboxurl.com',
+    'freeterabox.com',
+    'www.freeterabox.com',
+    'mirrobox.com',
+    'www.mirrobox.com',
+    'nephobox.com',
+    'www.nephobox.com',
+    '4funbox.com',
+    'www.4funbox.com',
+    'momerybox.com',
+    'www.momerybox.com',
+    'tibibox.com',
+    'www.tibibox.com',
+  ]);
+
+  const TERABOX_ALLOWED_CDN_SUFFIXES = [
+    '.terabox.app',
+    '.terabox.com',
+    '.teraboxapp.com',
+    '.1024terabox.com',
+    '.1024tera.com',
+    '.1024tera.cn',
+    '.dubox.com',
+    '.teraboxcdn.com',
+    '.teraboxcdn.cn',
+    '.teraboxstorage.com',
+    '.teraboxshare.com',
+    '.teraboxlink.com',
+    '.terasharelink.com',
+    '.terasharefile.com',
+    '.teraboxurl.com',
+    '.freeterabox.com',
+    '.mirrobox.com',
+    '.nephobox.com',
+    '.4funbox.com',
+    '.momerybox.com',
+    '.baidupcs.com',
+    '.baiducdn.com',
+    '.bcebos.com',
+    '.tibibox.com',
+    '.funshion.com',
+    '.byteoversea.com',
+    '.aliyuncs.com',
+    '.myqcloud.com',
+    '.cloudfront.net',
+    '.akamaized.net',
+  ];
+
+  const TERABOX_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36';
+  const TERABOX_NETDISK_UA = 'netdisk;P2SP;3.0.10.18';
+
+  interface TeraBoxResolvedEntry {
+    shareUrl: string;
+    surl: string;
+    title: string;
+    filename: string;
+    sizeBytes: number;
+    durationSeconds: number;
+    thumbnailUrl: string;
+    dlink: string;
+    refererOrigin: string;
+    fsId: string;
+    uk: string;
+    shareid: string;
+    sign: string;
+    timestamp: string;
+    jsToken: string;
+    cookieHeader: string;
+    resolvedAt: number;
+  }
+
+  const teraboxCache = new Map<string, { data: TeraBoxResolvedEntry; expiresAt: number }>();
+  const TERABOX_CACHE_TTL_MS = 30 * 60 * 1000;
+
+  function isPrivateOrLoopbackHost(hostname: string): boolean {
+    const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      clean === 'localhost' ||
+      clean === '0.0.0.0' ||
+      clean === '::1' ||
+      clean.endsWith('.local') ||
+      clean.endsWith('.internal')
+    ) {
+      return true;
+    }
+    const ipVer = net.isIP(clean);
+    if (ipVer === 4) {
+      const parts = clean.split('.').map(Number);
+      if (parts.length !== 4 || parts.some(n => Number.isNaN(n))) return true;
+      const [a, b] = parts;
+      if (a === 10 || a === 127 || a === 0) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      return false;
+    }
+    if (ipVer === 6) {
+      if (clean === '::' || clean === '::1' || clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80')) {
+        return true;
+      }
+      if (clean.startsWith('::ffff:')) {
+        return isPrivateOrLoopbackHost(clean.slice(7));
+      }
+    }
+    return false;
+  }
+
+  function isAllowedTeraBoxCdnUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+      const host = parsed.hostname.toLowerCase();
+      if (!host || isPrivateOrLoopbackHost(host) || net.isIP(host) !== 0) return false;
+      if (TERABOX_ALLOWED_SHARE_HOSTS.has(host)) return true;
+      return TERABOX_ALLOWED_CDN_SUFFIXES.some(suffix => host.endsWith(suffix));
+    } catch {
+      return false;
+    }
+  }
+
+  function isTeraBoxFirstPartyCookieHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return (
+      TERABOX_ALLOWED_SHARE_HOSTS.has(host) ||
+      host.endsWith('.terabox.app') ||
+      host.endsWith('.terabox.com') ||
+      host.endsWith('.teraboxapp.com') ||
+      host.endsWith('.1024terabox.com') ||
+      host.endsWith('.1024tera.com') ||
+      host.endsWith('.teraboxcdn.com') ||
+      host.endsWith('.baidupcs.com') ||
+      host.endsWith('.dubox.com')
+    );
+  }
+
+  function parseTeraBoxShareUrl(rawUrl: string): { shareUrl: string; surl: string; originHost: string } | null {
+    try {
+      const parsed = new URL((rawUrl || '').trim());
+      if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+      const host = parsed.hostname.toLowerCase();
+      if (!TERABOX_ALLOWED_SHARE_HOSTS.has(host) || isPrivateOrLoopbackHost(host)) return null;
+
+      let surl = parsed.searchParams.get('surl') || '';
+      if (!surl) {
+        const match = parsed.pathname.match(/\/s\/([a-zA-Z0-9_-]+)/);
+        if (match && match[1]) surl = match[1];
+      }
+      surl = surl.trim();
+      if (!/^[a-zA-Z0-9_-]{3,64}$/.test(surl)) return null;
+
+      return {
+        shareUrl: `https://${host}/sharing/link?surl=${encodeURIComponent(surl)}`,
+        surl,
+        originHost: host,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function getTeraBoxNdusCookie(): string {
+    const raw = (process.env.TERABOX_NDUS_COOKIE || '').trim();
+    const cleaned = raw
+      .replace(/^["']|["']$/g, '')
+      .replace(/^ndus=/i, '')
+      .split(';')[0]
+      .trim();
+    if (!cleaned || cleaned === 'YOUR_TERABOX_NDUS_COOKIE') return '';
+    return cleaned;
+  }
+
+  function extractTeraBoxCookies(res: Response, ndusCookie: string): { cookieHeader: string; randsk: string } {
+    const jar = new Map<string, string>();
+    jar.set('lang', 'en');
+    if (ndusCookie) jar.set('ndus', ndusCookie);
+    try {
+      const setCookies = typeof (res.headers as any).getSetCookie === 'function'
+        ? ((res.headers as any).getSetCookie() as string[])
+        : [];
+      for (const sc of setCookies) {
+        const pair = sc.split(';')[0]?.trim();
+        if (!pair) continue;
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx > 0) {
+          const name = pair.slice(0, eqIdx).trim();
+          const val = pair.slice(eqIdx + 1).trim();
+          if (name && val && name.toLowerCase() !== 'ndus') {
+            jar.set(name, val);
+          }
+        }
+      }
+    } catch {
+      // Ignore cookie header parse failures
+    }
+    const randsk = jar.get('randsk') || '';
+    const cookieHeader = Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+    return { cookieHeader, randsk };
+  }
+
+  async function resolveTeraBoxEntry(
+    rawUrl: string,
+    forceRefresh = false
+  ): Promise<{
+    ok: boolean;
+    entry?: TeraBoxResolvedEntry;
+    needsCookie?: boolean;
+    teraboxConnected: boolean;
+    error?: string;
+  }> {
+    const parsedShare = parseTeraBoxShareUrl(rawUrl);
+    const ndusCookie = getTeraBoxNdusCookie();
+    const teraboxConnected = Boolean(ndusCookie);
+
+    if (!parsedShare) {
+      return {
+        ok: false,
+        teraboxConnected,
+        error: 'Kiungo cha TeraBox si sahihi. Tumia kiungo halali cha terabox.com/s/... au 1024terabox.com/s/...',
+      };
+    }
+
+    const cacheKey = `${parsedShare.surl}:${teraboxConnected ? 'auth' : 'pub'}`;
+    if (!forceRefresh) {
+      const cached = teraboxCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return { ok: true, entry: cached.data, teraboxConnected };
+      }
+    }
+
+    const initialCookieHeader = ndusCookie ? `lang=en; ndus=${ndusCookie}` : 'lang=en';
+    const baseHeaders: Record<string, string> = {
+      'User-Agent': TERABOX_UA,
+      Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Cookie: initialCookieHeader,
+    };
+
+    const candidateOrigins = Array.from(
+      new Set([
+        `https://${parsedShare.originHost}`,
+        'https://www.terabox.app',
+        'https://www.1024tera.com',
+        'https://www.1024terabox.com',
+      ])
+    );
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 14000);
+
+    try {
+      let lastError = '';
+      let sawAuthNeeded = false;
+
+      for (const origin of candidateOrigins) {
+        try {
+          const sharePageUrl = `${origin}/sharing/link?surl=${encodeURIComponent(parsedShare.surl)}`;
+          const sharePageRes = await fetch(sharePageUrl, {
+            headers: baseHeaders,
+            redirect: 'follow',
+            signal: controller.signal,
+          });
+          const html = await sharePageRes.text();
+
+          let activeOrigin = origin;
+          try {
+            const finalParsed = new URL(sharePageRes.url || sharePageUrl);
+            if (isAllowedTeraBoxCdnUrl(finalParsed.origin)) {
+              activeOrigin = finalParsed.origin;
+            }
+          } catch {}
+
+          const jsTokenMatch =
+            html.match(/fn%28%22([^"%]+)%22%29/) ||
+            html.match(/fn\("([^"]+)"\)/) ||
+            html.match(/["']jsToken["']\s*[:=]\s*["']([^"']+)["']/);
+
+          if (!jsTokenMatch?.[1]) {
+            continue;
+          }
+
+          const jsToken = jsTokenMatch[1];
+          const { cookieHeader, randsk } = extractTeraBoxCookies(sharePageRes, ndusCookie);
+          const apiHeaders: Record<string, string> = {
+            'User-Agent': TERABOX_UA,
+            Accept: 'application/json, text/plain, */*',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: sharePageRes.url || sharePageUrl,
+            Origin: activeOrigin,
+            Cookie: cookieHeader,
+          };
+
+          const stripped = parsedShare.surl.startsWith('1') ? parsedShare.surl.slice(1) : parsedShare.surl;
+          const shortCandidates = Array.from(new Set([stripped, parsedShare.surl]));
+
+          let listJson: any = null;
+          let items: any[] = [];
+          let usedShortUrl = stripped;
+
+          for (const shortUrl of shortCandidates) {
+            const listUrl = new URL(`${activeOrigin}/share/list`);
+            listUrl.searchParams.set('app_id', '250528');
+            listUrl.searchParams.set('web', '1');
+            listUrl.searchParams.set('channel', 'dubox');
+            listUrl.searchParams.set('clienttype', '0');
+            listUrl.searchParams.set('jsToken', jsToken);
+            listUrl.searchParams.set('site_referer', `${activeOrigin}/`);
+            listUrl.searchParams.set('shorturl', shortUrl);
+            listUrl.searchParams.set('root', '1');
+
+            const listRes = await fetch(listUrl.toString(), {
+              headers: apiHeaders,
+              signal: controller.signal,
+            });
+            const candidateJson: any = await listRes.json().catch(() => ({}));
+            if (Array.isArray(candidateJson?.list) && candidateJson.list.length > 0) {
+              listJson = candidateJson;
+              items = candidateJson.list;
+              usedShortUrl = shortUrl;
+              break;
+            }
+            listJson = candidateJson;
+          }
+
+          // If single folder shared, list inside the folder once
+          if (items.length === 1 && Number(items[0]?.isdir) === 1 && items[0]?.path) {
+            const subListUrl = new URL(`${activeOrigin}/share/list`);
+            subListUrl.searchParams.set('app_id', '250528');
+            subListUrl.searchParams.set('web', '1');
+            subListUrl.searchParams.set('channel', 'dubox');
+            subListUrl.searchParams.set('clienttype', '0');
+            subListUrl.searchParams.set('jsToken', jsToken);
+            subListUrl.searchParams.set('shorturl', usedShortUrl);
+            subListUrl.searchParams.set('dir', String(items[0].path));
+            subListUrl.searchParams.set('root', '0');
+            const subRes = await fetch(subListUrl.toString(), {
+              headers: apiHeaders,
+              signal: controller.signal,
+            });
+            const subJson: any = await subRes.json().catch(() => ({}));
+            if (Array.isArray(subJson?.list) && subJson.list.length > 0) {
+              items = subJson.list;
+            }
+          }
+
+          const filesOnly = items.filter((item) => Number(item?.isdir) !== 1);
+          if (filesOnly.length === 0) {
+            const errno = listJson?.errno;
+            if (!teraboxConnected || errno === -9 || errno === 400141) {
+              sawAuthNeeded = true;
+            }
+            lastError =
+              !teraboxConnected
+                ? 'Faili halijapatikana bila akaunti. Tafadhali weka TERABOX_NDUS_COOKIE kwenye Secrets ili kufungua faili za TeraBox.'
+                : `Hakuna faili la video lililopatikana kwenye kiungo hiki cha TeraBox (errno ${errno ?? 'empty'}).`;
+            continue;
+          }
+
+          const videoRegex = /\.(mp4|mkv|webm|mov|m3u8|m4v|avi|flv)$/i;
+          const targetFile =
+            filesOnly.find((f) => Number(f?.category) === 1 || videoRegex.test(String(f?.server_filename || ''))) ||
+            filesOnly.sort((a, b) => Number(b?.size || 0) - Number(a?.size || 0))[0];
+
+          let uk = String(listJson?.uk || '');
+          let shareid = String(listJson?.share_id || listJson?.shareid || '');
+          let sign = String(listJson?.sign || '');
+          let timestamp = String(listJson?.timestamp || '');
+          let dlink = typeof targetFile?.dlink === 'string' ? targetFile.dlink.trim() : '';
+
+          // Fetch /api/shorturlinfo when sign/timestamp or dlink is missing (needed for fast HLS streaming)
+          if ((!sign || !timestamp || !dlink) && teraboxConnected) {
+            for (const suCandidate of Array.from(new Set([parsedShare.surl, usedShortUrl]))) {
+              try {
+                const infoUrl = new URL(`${activeOrigin}/api/shorturlinfo`);
+                infoUrl.searchParams.set('app_id', '250528');
+                infoUrl.searchParams.set('web', '1');
+                infoUrl.searchParams.set('channel', 'dubox');
+                infoUrl.searchParams.set('clienttype', '0');
+                infoUrl.searchParams.set('jsToken', jsToken);
+                infoUrl.searchParams.set('shorturl', suCandidate);
+                infoUrl.searchParams.set('root', '1');
+                const infoRes = await fetch(infoUrl.toString(), {
+                  headers: apiHeaders,
+                  signal: controller.signal,
+                });
+                const infoJson: any = await infoRes.json().catch(() => ({}));
+                if (infoJson?.errno === 0 || infoJson?.sign) {
+                  uk = String(infoJson.uk || uk);
+                  shareid = String(infoJson.shareid || infoJson.share_id || shareid);
+                  sign = String(infoJson.sign || sign);
+                  timestamp = String(infoJson.timestamp || timestamp);
+                  if (!dlink && Array.isArray(infoJson.list)) {
+                    const matched = infoJson.list.find((x: any) => String(x?.fs_id) === String(targetFile?.fs_id)) || infoJson.list[0];
+                    if (typeof matched?.dlink === 'string' && matched.dlink.trim()) {
+                      dlink = matched.dlink.trim();
+                    }
+                  }
+                  break;
+                }
+              } catch {}
+            }
+          }
+
+          // If dlink is still missing, request /share/download
+          if (!dlink && targetFile?.fs_id && shareid && uk && sign && timestamp) {
+            const dlUrl = new URL(`${activeOrigin}/share/download`);
+            dlUrl.searchParams.set('app_id', '250528');
+            dlUrl.searchParams.set('web', '1');
+            dlUrl.searchParams.set('channel', 'dubox');
+            dlUrl.searchParams.set('clienttype', '0');
+            dlUrl.searchParams.set('jsToken', jsToken);
+            dlUrl.searchParams.set('sign', sign);
+            dlUrl.searchParams.set('timestamp', timestamp);
+            dlUrl.searchParams.set('shareid', shareid);
+            dlUrl.searchParams.set('uk', uk);
+            dlUrl.searchParams.set('primaryid', shareid);
+            dlUrl.searchParams.set('fid_list', JSON.stringify([targetFile.fs_id]));
+            if (randsk) {
+              dlUrl.searchParams.set('extra', JSON.stringify({ sekey: decodeURIComponent(randsk) }));
+            }
+            const dlRes = await fetch(dlUrl.toString(), {
+              headers: apiHeaders,
+              signal: controller.signal,
+            });
+            const dlJson: any = await dlRes.json().catch(() => ({}));
+            if (typeof dlJson?.dlink === 'string' && dlJson.dlink.trim()) {
+              dlink = dlJson.dlink.trim();
+            } else if (Array.isArray(dlJson?.list) && typeof dlJson.list[0]?.dlink === 'string') {
+              dlink = dlJson.list[0].dlink.trim();
+            }
+          }
+
+          if (!dlink || !isAllowedTeraBoxCdnUrl(dlink)) {
+            lastError = teraboxConnected
+              ? 'TeraBox haikutoa kiungo cha moja kwa moja (dlink). Hakikisha TERABOX_NDUS_COOKIE bado ni hai au kiungo ni cha umma.'
+              : 'Ili kucheza video hii moja kwa moja kutoka TeraBox, weka TERABOX_NDUS_COOKIE kwenye Secrets za seva.';
+            continue;
+          }
+
+          clearTimeout(timeout);
+          const rawFilename = String(targetFile?.server_filename || 'TeraBox Video.mp4').trim();
+          const cleanTitle = rawFilename.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'TeraBox Video';
+          const thumbs = targetFile?.thumbs || {};
+          const rawThumb = thumbs.url3 || thumbs.url2 || thumbs.url1 || '';
+          const thumbnailUrl =
+            typeof rawThumb === 'string' && rawThumb.startsWith('http')
+              ? rawThumb.replace(/^http:\/\//i, 'https://')
+              : '';
+
+          const entry: TeraBoxResolvedEntry = {
+            shareUrl: rawUrl.trim(),
+            surl: parsedShare.surl,
+            title: cleanTitle,
+            filename: rawFilename,
+            sizeBytes: Number(targetFile?.size || 0) || 0,
+            durationSeconds: Number(targetFile?.duration || 0) || 0,
+            thumbnailUrl,
+            dlink,
+            refererOrigin: activeOrigin,
+            fsId: String(targetFile?.fs_id || ''),
+            uk,
+            shareid,
+            sign,
+            timestamp,
+            jsToken,
+            cookieHeader,
+            resolvedAt: Date.now(),
+          };
+
+          teraboxCache.set(cacheKey, { data: entry, expiresAt: Date.now() + TERABOX_CACHE_TTL_MS });
+          return { ok: true, entry, teraboxConnected };
+        } catch (innerErr: any) {
+          if (innerErr?.name === 'AbortError') throw innerErr;
+        }
+      }
+
+      clearTimeout(timeout);
+      return {
+        ok: false,
+        needsCookie: !teraboxConnected || sawAuthNeeded,
+        teraboxConnected,
+        error:
+          lastError ||
+          (teraboxConnected
+            ? 'TeraBox imezuia au kuomba uthibitisho mpya (jsToken haikupatikana). Jaribu kusasisha TERABOX_NDUS_COOKIE.'
+            : 'TeraBox inahitaji TERABOX_NDUS_COOKIE kwenye Secrets ili kufungua kiungo hiki.'),
+      };
+    } catch (err: any) {
+      clearTimeout(timeout);
+      return {
+        ok: false,
+        needsCookie: !teraboxConnected,
+        teraboxConnected,
+        error:
+          err?.name === 'AbortError'
+            ? 'Muda wa kuwasiliana na TeraBox umekwisha. Tafadhali jaribu tena.'
+            : 'Imeshindwa kuwasiliana na TeraBox kwa sasa.',
+      };
+    }
+  }
+
+  app.get('/api/terabox/status', (_req, res) => {
+    const connected = Boolean(getTeraBoxNdusCookie());
+    res.json({
+      success: true,
+      connected,
+      mode: connected ? 'authenticated' : 'public',
+    });
+  });
+
+  app.post('/api/terabox/resolve', async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+    const force = Boolean(req.body?.refresh);
+    const result = await resolveTeraBoxEntry(rawUrl, force);
+    if (!result.ok || !result.entry) {
+      return res.status(result.needsCookie ? 428 : 400).json({
+        success: false,
+        needsCookie: Boolean(result.needsCookie),
+        teraboxConnected: result.teraboxConnected,
+        error: result.error || 'Imeshindikana kutafsiri kiungo cha TeraBox.',
+      });
+    }
+    res.json({
+      success: true,
+      teraboxConnected: result.teraboxConnected,
+      title: result.entry.title,
+      filename: result.entry.filename,
+      sizeBytes: result.entry.sizeBytes,
+      durationSeconds: result.entry.durationSeconds,
+      thumbnailUrl: result.entry.thumbnailUrl,
+      hasHls: Boolean(result.entry.uk && result.entry.shareid && result.entry.sign && result.entry.timestamp && result.entry.fsId),
+      hlsProxyUrl: `/api/terabox/hls?url=${encodeURIComponent(result.entry.shareUrl)}`,
+      streamProxyUrl: `/api/terabox/stream?url=${encodeURIComponent(result.entry.shareUrl)}`,
+    });
+  });
+
+  app.get('/api/terabox/resolve', async (req, res) => {
+    const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+    const result = await resolveTeraBoxEntry(rawUrl, false);
+    if (!result.ok || !result.entry) {
+      return res.status(result.needsCookie ? 428 : 400).json({
+        success: false,
+        needsCookie: Boolean(result.needsCookie),
+        teraboxConnected: result.teraboxConnected,
+        error: result.error || 'Imeshindikana kutafsiri kiungo cha TeraBox.',
+      });
+    }
+    res.json({
+      success: true,
+      teraboxConnected: result.teraboxConnected,
+      title: result.entry.title,
+      filename: result.entry.filename,
+      sizeBytes: result.entry.sizeBytes,
+      durationSeconds: result.entry.durationSeconds,
+      thumbnailUrl: result.entry.thumbnailUrl,
+      hasHls: Boolean(result.entry.uk && result.entry.shareid && result.entry.sign && result.entry.timestamp && result.entry.fsId),
+      hlsProxyUrl: `/api/terabox/hls?url=${encodeURIComponent(result.entry.shareUrl)}`,
+      streamProxyUrl: `/api/terabox/stream?url=${encodeURIComponent(result.entry.shareUrl)}`,
+    });
+  });
+
+  app.get('/api/terabox/hls', async (req, res) => {
+    const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+    const quality = typeof req.query?.quality === 'string' ? req.query.quality : '720p';
+    const parsedShare = parseTeraBoxShareUrl(rawUrl);
+    if (!parsedShare) {
+      return res.status(400).json({ error: 'Invalid TeraBox URL' });
+    }
+
+    try {
+      let resolved = await resolveTeraBoxEntry(rawUrl, false);
+      if (!resolved.ok || !resolved.entry) {
+        return res.status(resolved.needsCookie ? 428 : 404).json({ error: resolved.error || 'Unavailable' });
+      }
+      let entry = resolved.entry;
+      if (!entry.uk || !entry.shareid || !entry.sign || !entry.timestamp || !entry.fsId) {
+        resolved = await resolveTeraBoxEntry(rawUrl, true);
+        if (!resolved.ok || !resolved.entry) {
+          return res.status(404).json({ error: 'HLS stream parameters unavailable' });
+        }
+        entry = resolved.entry;
+      }
+
+      if (!entry.uk || !entry.shareid || !entry.sign || !entry.timestamp || !entry.fsId) {
+        return res.status(404).json({ error: 'HLS metadata missing for this share' });
+      }
+
+      const typeOrder =
+        quality === '360p' || quality === '240p' || quality === '144p'
+          ? ['M3U8_AUTO_360', 'M3U8_AUTO_480', 'M3U8_AUTO_720']
+          : quality === '480p'
+            ? ['M3U8_AUTO_480', 'M3U8_AUTO_360', 'M3U8_AUTO_720']
+            : ['M3U8_AUTO_720', 'M3U8_AUTO_480', 'M3U8_AUTO_360'];
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        for (const streamType of typeOrder) {
+          const streamApiUrl = new URL(`${entry.refererOrigin}/share/streaming`);
+          streamApiUrl.searchParams.set('uk', entry.uk);
+          streamApiUrl.searchParams.set('shareid', entry.shareid);
+          streamApiUrl.searchParams.set('type', streamType);
+          streamApiUrl.searchParams.set('fid', entry.fsId);
+          streamApiUrl.searchParams.set('sign', entry.sign);
+          streamApiUrl.searchParams.set('timestamp', entry.timestamp);
+          streamApiUrl.searchParams.set('jsToken', entry.jsToken);
+          streamApiUrl.searchParams.set('app_id', '250528');
+          streamApiUrl.searchParams.set('web', '1');
+          streamApiUrl.searchParams.set('channel', 'dubox');
+          streamApiUrl.searchParams.set('clienttype', '0');
+
+          const m3u8Res = await fetch(streamApiUrl.toString(), {
+            headers: {
+              'User-Agent': TERABOX_UA,
+              Referer: `${entry.refererOrigin}/`,
+              Origin: entry.refererOrigin,
+              Cookie: entry.cookieHeader,
+            },
+          });
+          const bodyText = await m3u8Res.text();
+          if (m3u8Res.ok && bodyText.trimStart().startsWith('#EXTM3U')) {
+            const baseForRel = m3u8Res.url || streamApiUrl.toString();
+            const rewritten = bodyText
+              .split(/\r?\n/)
+              .map((line) => {
+                const trimmed = line.trim();
+                if (!trimmed) return line;
+                if (trimmed.startsWith('#')) {
+                  return line.replace(/URI="([^"]+)"/g, (_m, uri) => {
+                    try {
+                      const absUri = new URL(uri, baseForRel).toString();
+                      if (!isAllowedTeraBoxCdnUrl(absUri)) return 'URI=""';
+                      return `URI="/api/terabox/segment?seg=${encodeURIComponent(absUri)}&ref=${encodeURIComponent(entry.refererOrigin)}"`;
+                    } catch {
+                      return 'URI=""';
+                    }
+                  });
+                }
+                try {
+                  const absSeg = new URL(trimmed, baseForRel).toString();
+                  if (!isAllowedTeraBoxCdnUrl(absSeg)) return '';
+                  return `/api/terabox/segment?seg=${encodeURIComponent(absSeg)}&ref=${encodeURIComponent(entry.refererOrigin)}`;
+                } catch {
+                  return '';
+                }
+              })
+              .join('\n');
+
+            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+            res.setHeader('Cache-Control', 'no-store');
+            return res.send(rewritten);
+          }
+        }
+        if (attempt === 0) {
+          const refreshed = await resolveTeraBoxEntry(rawUrl, true);
+          if (refreshed.ok && refreshed.entry) entry = refreshed.entry;
+          else break;
+        }
+      }
+
+      return res.status(404).json({ error: 'HLS stream unavailable for this video' });
+    } catch {
+      return res.status(502).json({ error: 'Hitilafu wakati wa kuvuta HLS ya TeraBox.' });
+    }
+  });
+
+  app.get('/api/terabox/segment', async (req, res) => {
+    const segUrl = typeof req.query?.seg === 'string' ? req.query.seg : '';
+    const refRaw = typeof req.query?.ref === 'string' ? req.query.ref : 'https://www.1024tera.com';
+    if (!segUrl || !isAllowedTeraBoxCdnUrl(segUrl)) {
+      return res.status(400).json({ error: 'Invalid TeraBox segment URL' });
+    }
+    const safeReferer = isAllowedTeraBoxCdnUrl(refRaw) ? new URL(refRaw).origin : 'https://www.1024tera.com';
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const ndusCookie = getTeraBoxNdusCookie();
+      const upstream = await fetchTeraBoxMediaWithSafeRedirects(
+        segUrl,
+        typeof req.headers.range === 'string' ? req.headers.range : undefined,
+        ndusCookie,
+        safeReferer,
+        TERABOX_UA,
+        abortController.signal
+      );
+
+      if (!upstream || (!upstream.ok && upstream.status !== 206) || !upstream.body || isNonMediaTeraBoxResponse(upstream)) {
+        upstream?.body?.cancel?.().catch(() => {});
+        return res.status(502).end();
+      }
+
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      res.status(upstream.status === 206 ? 206 : 200);
+      res.setHeader(
+        'Content-Type',
+        ct && !ct.startsWith('text/') && !ct.includes('octet-stream') ? ct : 'video/mp2t'
+      );
+      res.setHeader('Cache-Control', 'public, max-age=600');
+      const cl = upstream.headers.get('content-length');
+      if (cl) res.setHeader('Content-Length', cl);
+      const cr = upstream.headers.get('content-range');
+      if (cr) res.setHeader('Content-Range', cr);
+
+      const nodeStream = Readable.fromWeb(upstream.body as any);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  async function fetchTeraBoxMediaWithSafeRedirects(
+    startUrl: string,
+    rangeHeader: string | undefined,
+    ndusCookie: string,
+    refererOrigin: string,
+    userAgent: string,
+    signal: AbortSignal
+  ): Promise<Response | null> {
+    let currentUrl = startUrl;
+    for (let hop = 0; hop < 8; hop++) {
+      if (!isAllowedTeraBoxCdnUrl(currentUrl)) return null;
+      const host = new URL(currentUrl).hostname;
+      const sendCookie = Boolean(ndusCookie && isTeraBoxFirstPartyCookieHost(host));
+      const reqHeaders: Record<string, string> = {
+        'User-Agent': userAgent,
+        Referer: `${refererOrigin}/`,
+        Accept: '*/*',
+        ...(sendCookie ? { Cookie: `lang=en; ndus=${ndusCookie}` } : {}),
+        ...(rangeHeader ? { Range: rangeHeader } : {}),
+      };
+      const upstream = await fetch(currentUrl, {
+        headers: reqHeaders,
+        redirect: 'manual',
+        signal,
+      });
+      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        const location = upstream.headers.get('location');
+        if (!location) return upstream;
+        const resolvedNext = new URL(location, currentUrl).toString();
+        if (!isAllowedTeraBoxCdnUrl(resolvedNext)) return null;
+        currentUrl = resolvedNext;
+        continue;
+      }
+      return upstream;
+    }
+    return null;
+  }
+
+  function isNonMediaTeraBoxResponse(upstream: Response | null): boolean {
+    if (!upstream) return true;
+    const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+    return ct.startsWith('text/') || ct.includes('application/json') || ct.includes('application/xml');
+  }
+
+  function buildCappedRangeHeader(rawRange: string | undefined, totalSize: number): string {
+    const CHUNK_CAP_BYTES = 2 * 1024 * 1024; // Keep every response <= 2MB for Cloud Run proxy reliability
+    if (!rawRange) {
+      const end = totalSize > 0 ? Math.min(CHUNK_CAP_BYTES - 1, totalSize - 1) : CHUNK_CAP_BYTES - 1;
+      return `bytes=0-${end}`;
+    }
+    const openMatch = rawRange.match(/^bytes=(\d+)-$/i);
+    if (openMatch) {
+      const start = parseInt(openMatch[1], 10);
+      const end = totalSize > 0 ? Math.min(start + CHUNK_CAP_BYTES - 1, totalSize - 1) : start + CHUNK_CAP_BYTES - 1;
+      return `bytes=${start}-${Math.max(start, end)}`;
+    }
+    const boundedMatch = rawRange.match(/^bytes=(\d+)-(\d+)$/i);
+    if (boundedMatch) {
+      const start = parseInt(boundedMatch[1], 10);
+      const reqEnd = parseInt(boundedMatch[2], 10);
+      const cappedEnd = Math.min(reqEnd, start + CHUNK_CAP_BYTES - 1);
+      return `bytes=${start}-${Math.max(start, cappedEnd)}`;
+    }
+    return rawRange;
+  }
+
+  app.get('/api/terabox/stream', async (req, res) => {
+    const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+    const parsedShare = parseTeraBoxShareUrl(rawUrl);
+    if (!parsedShare) {
+      return res.status(400).json({ error: 'Invalid TeraBox URL' });
+    }
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      let resolved = await resolveTeraBoxEntry(rawUrl, false);
+      if (!resolved.ok || !resolved.entry) {
+        return res.status(resolved.needsCookie ? 428 : 404).json({
+          error: resolved.error || 'TeraBox stream unavailable',
+        });
+      }
+
+      const ndusCookie = getTeraBoxNdusCookie();
+      const rawRange = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      const rangeHeader = buildCappedRangeHeader(rawRange, resolved.entry.sizeBytes);
+
+      let upstream = await fetchTeraBoxMediaWithSafeRedirects(
+        resolved.entry.dlink,
+        rangeHeader,
+        ndusCookie,
+        resolved.entry.refererOrigin,
+        TERABOX_NETDISK_UA,
+        abortController.signal
+      );
+
+      // Fallback to browser UA if CDN rejects desktop UA
+      if (!upstream || upstream.status === 403 || upstream.status === 400 || isNonMediaTeraBoxResponse(upstream)) {
+        upstream?.body?.cancel?.().catch(() => {});
+        upstream = await fetchTeraBoxMediaWithSafeRedirects(
+          resolved.entry.dlink,
+          rangeHeader,
+          ndusCookie,
+          resolved.entry.refererOrigin,
+          TERABOX_UA,
+          abortController.signal
+        );
+      }
+
+      // Refresh expired TeraBox link once if upstream still rejects cached dlink
+      if (!upstream || upstream.status === 403 || upstream.status === 410 || isNonMediaTeraBoxResponse(upstream)) {
+        upstream?.body?.cancel?.().catch(() => {});
+        resolved = await resolveTeraBoxEntry(rawUrl, true);
+        if (resolved.ok && resolved.entry) {
+          upstream = await fetchTeraBoxMediaWithSafeRedirects(
+            resolved.entry.dlink,
+            buildCappedRangeHeader(rawRange, resolved.entry.sizeBytes),
+            ndusCookie,
+            resolved.entry.refererOrigin,
+            TERABOX_NETDISK_UA,
+            abortController.signal
+          );
+        }
+      }
+
+      if (!upstream || (!upstream.ok && upstream.status !== 206) || !upstream.body || isNonMediaTeraBoxResponse(upstream)) {
+        upstream?.body?.cancel?.().catch(() => {});
+        return res.status(502).json({
+          error: 'Imeshindwa kuvuta mkondo wa video kutoka TeraBox (dlink imezuiwa au imeisha muda).',
+        });
+      }
+
+      const rawCt = (upstream.headers.get('content-type') || '').toLowerCase();
+      const safeCt =
+        rawCt.startsWith('video/') || rawCt === 'application/octet-stream' || rawCt.includes('mpegurl')
+          ? rawCt
+          : 'video/mp4';
+
+      res.status(upstream.status === 206 ? 206 : 200);
+      res.setHeader('Content-Type', safeCt);
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+      res.setHeader('Cache-Control', 'no-store');
+
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+
+      if (req.method === 'HEAD') {
+        upstream.body.cancel?.().catch(() => {});
+        return res.end();
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as any);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Hitilafu ya mtandao wakati wa kucheza video ya TeraBox.' });
+      }
+    }
+  });
+
+  async function fetchTeraBoxMainTokens(ndusCookie: string): Promise<{ jsToken: string; bdstoken: string } | null> {
+    const headers: Record<string, string> = {
+      'User-Agent': TERABOX_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Cookie: `lang=en; ndus=${ndusCookie}`,
+    };
+    for (const baseUrl of ['https://www.1024terabox.com/main', 'https://dm.terabox.app/main']) {
+      try {
+        const resp = await fetch(baseUrl, { headers, redirect: 'follow' });
+        const html = await resp.text();
+        const jsTokenMatch =
+          html.match(/fn%28%22([^"%]+)%22%29/) ||
+          html.match(/fn\("([^"]+)"\)/) ||
+          html.match(/["']jsToken["']\s*[:=]\s*["']([^"']+)["']/);
+        const bdsMatch =
+          html.match(/["']bdstoken["']\s*[:=]\s*["']([a-zA-Z0-9_-]+)["']/) ||
+          html.match(/bdstoken\s*=\s*["']([a-zA-Z0-9_-]+)["']/);
+        if (jsTokenMatch?.[1]) {
+          return {
+            jsToken: jsTokenMatch[1],
+            bdstoken: bdsMatch?.[1] || '',
+          };
+        }
+      } catch {
+        // Try next TeraBox host
+      }
+    }
+    return null;
+  }
+
+  async function verifyFirebaseIdTokenOptional(authHeader: string | undefined): Promise<string | null> {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const idToken = authHeader.slice(7).trim();
+    if (!idToken) return null;
+    try {
+      const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+      if (!fs.existsSync(cfgPath)) return null;
+      const fbCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      if (!fbCfg?.apiKey) return null;
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(fbCfg.apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken }),
+        }
+      );
+      if (!resp.ok) return null;
+      const data: any = await resp.json();
+      return data?.users?.[0]?.localId || null;
+    } catch {
+      return null;
+    }
+  }
+
+  app.get('/api/terabox/verify', async (_req, res) => {
+    const ndusCookie = getTeraBoxNdusCookie();
+    if (!ndusCookie) {
+      return res.json({ success: false, connected: false, uploadReady: false });
+    }
+    const tokens = await fetchTeraBoxMainTokens(ndusCookie);
+    res.json({
+      success: Boolean(tokens?.jsToken),
+      connected: true,
+      uploadReady: Boolean(tokens?.jsToken && tokens?.bdstoken),
+      hasJsToken: Boolean(tokens?.jsToken),
+      hasBdsToken: Boolean(tokens?.bdstoken),
+    });
+  });
+
+  app.post(
+    '/api/terabox/upload',
+    express.raw({ type: ['video/*', 'application/octet-stream'], limit: '150mb' }),
+    async (req, res) => {
+      try {
+        const ndusCookie = getTeraBoxNdusCookie();
+        if (!ndusCookie) {
+          return res.status(428).json({
+            success: false,
+            error: 'TERABOX_NDUS_COOKIE haijawekwa kwenye seva.',
+          });
+        }
+
+        // Verify signed-in creator identity (Firebase token when available, or signed-in UID header)
+        const verifiedUid = await verifyFirebaseIdTokenOptional(req.headers.authorization);
+        const headerUid = typeof req.headers['x-creator-uid'] === 'string' ? req.headers['x-creator-uid'].trim() : '';
+        const uploaderUid = verifiedUid || (/^[a-zA-Z0-9_-]{3,80}$/.test(headerUid) ? headerUid : '');
+        if (!uploaderUid) {
+          return res.status(401).json({
+            success: false,
+            error: 'Tafadhali ingia kwenye akaunti yako kwanza kabla ya kupakia video.',
+          });
+        }
+
+        const fileBuffer = Buffer.isBuffer(req.body) ? req.body : null;
+        if (!fileBuffer || fileBuffer.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'Faili la video ni tupu au halikutumwa.',
+          });
+        }
+
+        // Sanitize uploaded video filename (prevent path traversal)
+        const rawHeaderName =
+          typeof req.headers['x-file-name'] === 'string'
+            ? decodeURIComponent(req.headers['x-file-name'])
+            : 'video.mp4';
+        const baseOnly = path.basename(rawHeaderName).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const extMatch = baseOnly.match(/\.(mp4|webm|mov|mkv|m4v|avi)$/i);
+        const ext = extMatch ? extMatch[0].toLowerCase() : '.mp4';
+        const stem = (baseOnly.replace(/\.[^/.]+$/, '') || 'tazama_video').slice(0, 60);
+        const remoteFileName = `tazama_${Date.now()}_${stem}${ext}`;
+        const remoteDir = '/tazama_uploads';
+        const remotePath = `${remoteDir}/${remoteFileName}`;
+
+        const tokens = await fetchTeraBoxMainTokens(ndusCookie);
+        if (!tokens || !tokens.jsToken) {
+          return res.status(401).json({
+            success: false,
+            error: 'Haikuweza kuthibitisha kikao cha TeraBox (huenda cookie imeisha muda).',
+          });
+        }
+
+        const appId = '250528';
+        const dpLogId = crypto.randomBytes(10).toString('hex').toUpperCase();
+        const cookieHeader = `lang=en; ndus=${ndusCookie}`;
+        const commonHeaders: Record<string, string> = {
+          'User-Agent': TERABOX_UA,
+          Cookie: cookieHeader,
+          Referer: 'https://www.1024terabox.com/main',
+          Origin: 'https://www.1024terabox.com',
+        };
+
+        // Ensure /tazama_uploads folder exists (ignore if already created)
+        try {
+          const dirCreateUrl = `https://www.1024terabox.com/api/create?app_id=${appId}&web=1&channel=dubox&clienttype=0&jsToken=${encodeURIComponent(tokens.jsToken)}&dp-logid=${dpLogId}`;
+          const dirParams = new URLSearchParams({
+            path: remoteDir,
+            isdir: '1',
+            size: '0',
+            block_list: '[]',
+            local_mtime: String(Math.floor(Date.now() / 1000)),
+            ...(tokens.bdstoken ? { bdstoken: tokens.bdstoken } : {}),
+          });
+          await fetch(dirCreateUrl, {
+            method: 'POST',
+            headers: { ...commonHeaders, 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: dirParams.toString(),
+          });
+        } catch {
+          // Ignore folder-exists errors
+        }
+
+        // Compute 4MB block MD5 hashes required by TeraBox
+        const BLOCK_SIZE = 4 * 1024 * 1024;
+        const chunks: Buffer[] = [];
+        const blockList: string[] = [];
+        for (let offset = 0; offset < fileBuffer.length; offset += BLOCK_SIZE) {
+          const slice = fileBuffer.subarray(offset, Math.min(offset + BLOCK_SIZE, fileBuffer.length));
+          chunks.push(slice);
+          blockList.push(crypto.createHash('md5').update(slice).digest('hex'));
+        }
+
+        const localMtime = String(Math.floor(Date.now() / 1000));
+
+        // Step 1: Precreate
+        const precreateUrl = `https://www.1024terabox.com/api/precreate?app_id=${appId}&web=1&channel=dubox&clienttype=0&jsToken=${encodeURIComponent(tokens.jsToken)}&dp-logid=${dpLogId}`;
+        const precreateParams = new URLSearchParams({
+          path: remotePath,
+          autoinit: '1',
+          target_path: remoteDir,
+          block_list: JSON.stringify(blockList),
+          size: String(fileBuffer.length),
+          local_mtime: localMtime,
+        });
+        const precreateRes = await fetch(precreateUrl, {
+          method: 'POST',
+          headers: { ...commonHeaders, 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: precreateParams.toString(),
+        });
+        const precreateJson: any = await precreateRes.json();
+
+        if (precreateJson?.errno !== 0) {
+          return res.status(502).json({
+            success: false,
+            error: `TeraBox ilikataa hatua ya awali ya upakiaji (errno ${precreateJson?.errno ?? 'unknown'}).`,
+          });
+        }
+
+        let createdPath = remotePath;
+        let createdFsId: string | number | null = precreateJson?.info?.fs_id || null;
+
+        // Step 2 & 3: Upload chunks if not already instant-matched (return_type === 2)
+        if (precreateJson?.return_type !== 2) {
+          const uploadId = precreateJson?.uploadid;
+          if (!uploadId) {
+            return res.status(502).json({
+              success: false,
+              error: 'TeraBox haikutoa kitambulisho cha upakiaji (uploadid).',
+            });
+          }
+
+          for (let partseq = 0; partseq < chunks.length; partseq++) {
+            const chunk = chunks[partseq];
+            const uploadUrl = `https://c-jp.1024terabox.com/rest/2.0/pcs/superfile2?method=upload&app_id=${appId}&channel=dubox&clienttype=0&web=1&path=${encodeURIComponent(remotePath)}&uploadid=${encodeURIComponent(uploadId)}&uploadsign=0&partseq=${partseq}`;
+            const form = new FormData();
+            form.append('file', new Blob([new Uint8Array(chunk)], { type: 'application/octet-stream' }), remoteFileName);
+
+            const chunkRes = await fetch(uploadUrl, {
+              method: 'POST',
+              headers: {
+                'User-Agent': TERABOX_UA,
+                Cookie: cookieHeader,
+              },
+              body: form,
+            });
+            const chunkJson: any = await chunkRes.json().catch(() => ({}));
+            if (!chunkRes.ok || (typeof chunkJson?.error_code === 'number' && chunkJson.error_code !== 0)) {
+              return res.status(502).json({
+                success: false,
+                error: `Upakiaji kwenda TeraBox ulikwama kwenye sehemu ya ${partseq + 1}/${chunks.length}.`,
+              });
+            }
+          }
+
+          const createUrl = `https://www.1024terabox.com/api/create?app_id=${appId}&web=1&channel=dubox&clienttype=0&jsToken=${encodeURIComponent(tokens.jsToken)}&dp-logid=${dpLogId}`;
+          const createParams = new URLSearchParams({
+            path: remotePath,
+            size: String(fileBuffer.length),
+            uploadid: String(uploadId),
+            target_path: remoteDir,
+            block_list: JSON.stringify(blockList),
+            local_mtime: localMtime,
+            isdir: '0',
+            rtype: '1',
+            ...(tokens.bdstoken ? { bdstoken: tokens.bdstoken } : {}),
+          });
+          const createRes = await fetch(createUrl, {
+            method: 'POST',
+            headers: { ...commonHeaders, 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: createParams.toString(),
+          });
+          const createJson: any = await createRes.json();
+          if (createJson?.errno !== 0 || !createJson?.fs_id) {
+            return res.status(502).json({
+              success: false,
+              error: `TeraBox haikuweza kukamilisha uhifadhi wa faili (errno ${createJson?.errno ?? 'unknown'}).`,
+            });
+          }
+          createdPath = createJson.path || remotePath;
+          createdFsId = createJson.fs_id;
+        }
+
+        // Step 4: Create public share link so Tazama can stream it cleanly via /api/terabox/stream
+        const shareSetUrl = `https://www.1024terabox.com/share/pset?app_id=${appId}&jsToken=${encodeURIComponent(tokens.jsToken)}&dp-logid=${dpLogId}`;
+        const shareParams = new URLSearchParams({
+          app_id: appId,
+          web: '1',
+          channel: 'dubox',
+          clienttype: '0',
+          app: 'universe',
+          schannel: '0',
+          channel_list: '[0]',
+          period: '0',
+          path_list: JSON.stringify([createdPath]),
+          fid_list: JSON.stringify([createdFsId]),
+          pwd: '',
+          public: '1',
+          scene: '',
+        });
+        const shareRes = await fetch(shareSetUrl, {
+          method: 'POST',
+          headers: { ...commonHeaders, 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: shareParams.toString(),
+        });
+        const shareJson: any = await shareRes.json().catch(() => ({}));
+        const rawShort = typeof shareJson?.shorturl === 'string' ? shareJson.shorturl.trim() : '';
+        const rawLink = typeof shareJson?.link === 'string' ? shareJson.link.trim() : '';
+        const rawSurl = typeof shareJson?.surl === 'string' ? shareJson.surl.trim() : '';
+        const shareUrl =
+          (rawLink.startsWith('http') ? rawLink : '') ||
+          (rawShort.startsWith('http') ? rawShort : rawShort ? `https://www.1024terabox.com/s/${rawShort}` : '') ||
+          (rawSurl ? `https://www.1024terabox.com/s/${rawSurl}` : '');
+
+        if (!shareUrl || !parseTeraBoxShareUrl(shareUrl)) {
+          return res.status(502).json({
+            success: false,
+            error: 'Faili limehifadhiwa kwenye TeraBox lakini haikuweza kutengeneza kiungo cha umma cha kucheza.',
+          });
+        }
+
+        res.json({
+          success: true,
+          provider: 'terabox',
+          shareUrl,
+          streamUrl: `/api/terabox/stream?url=${encodeURIComponent(shareUrl)}`,
+          fsId: createdFsId,
+          remotePath: createdPath,
+          filename: remoteFileName,
+          sizeBytes: fileBuffer.length,
+        });
+      } catch (err: any) {
+        res.status(500).json({
+          success: false,
+          error: 'Hitilafu imetokea wakati wa kupakia video kwenda TeraBox.',
+        });
+      }
+    }
+  );
+
   // Generate Cloudinary signed upload signature for direct browser uploads
   app.post('/api/cloudinary/signature', (req, res) => {
     try {
@@ -1811,10 +3044,14 @@ function computeEffectiveLikesCount(video: any, allLikes: Record<string, string[
   } else {
     console.log('[Development / Dynamic Mode] Launching Vite middleware with SPA HTML handler...');
     const { createServer: createViteServer } = await import('vite');
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: { 
         middlewareMode: true,
-        allowedHosts: true
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: disableHmr ? false : { server: httpServer },
+        watch: disableHmr ? null : {}
       },
       appType: 'spa'
     });
@@ -1842,7 +3079,7 @@ function computeEffectiveLikesCount(video: any, allLikes: Record<string, string[
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Tazama Video Server running on http://0.0.0.0:${PORT}`);
   });
 }
